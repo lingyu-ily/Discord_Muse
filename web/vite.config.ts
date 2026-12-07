@@ -6,7 +6,7 @@ import path from 'node:path';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: {
-    outDir: path.resolve(__dirname, '../dist/web'),
+    outDir: path.resolve(__dirname, '../dist/public'),
     emptyOutDir: true,
   },
   server: {

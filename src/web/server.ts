@@ -568,7 +568,7 @@ export function createWebServer(deps: WebServerDeps) {
   app.use('/api', api);
 
   // Serve built React SPA if present
-  const resolvedStaticDir = deps.staticDir ?? path.resolve(process.cwd(), 'dist', 'web');
+  const resolvedStaticDir = deps.staticDir ?? path.resolve(process.cwd(), 'dist', 'public');
   if (fs.existsSync(resolvedStaticDir)) {
     app.use(express.static(resolvedStaticDir));
     app.get('*', (req, res, next) => {

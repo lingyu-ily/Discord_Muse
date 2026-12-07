@@ -35,6 +35,13 @@ export class BinaryManager {
       return this.resolvedFfmpeg;
     }
 
+    const isWin = process.platform === 'win32';
+    const localFfmpeg = path.join(this.binDir, isWin ? 'ffmpeg.exe' : 'ffmpeg');
+    if (fs.existsSync(localFfmpeg) && this.isExecutableAvailable(localFfmpeg, ['-version'])) {
+      this.resolvedFfmpeg = localFfmpeg;
+      return this.resolvedFfmpeg;
+    }
+
     if (this.isExecutableAvailable('ffmpeg', ['-version'])) {
       this.resolvedFfmpeg = 'ffmpeg';
       return this.resolvedFfmpeg;
