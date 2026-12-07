@@ -116,8 +116,8 @@ export function renderPlayerPanel(
 
   const footerText =
     options.isControlChannel && settings.controlChannelDirectRequest
-      ? '💡 直接在此頻道輸入欄貼上連結或歌名即可點歌（支援 &list= 合輯選單） • 點擊「管理佇列」開啟個人專屬移除選單'
-      : '💡 點擊「管理佇列」可開啟僅限自己可見的移除選單 • 支援 &list= 合輯選單';
+      ? '💡 直接在此頻道輸入欄貼上連結或歌名即可點歌'
+      : '💡 點擊「管理佇列」可開啟移除選單 • 支援合輯選單';
   embed.setFooter({ text: footerText }).setTimestamp();
 
   const row1 = new ActionRowBuilder<ButtonBuilder>().addComponents(
