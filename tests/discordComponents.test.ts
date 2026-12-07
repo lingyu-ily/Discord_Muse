@@ -61,8 +61,34 @@ test('Discord interactive payloads never produce duplicate component custom_ids'
     const settings = db.getGuildSettings(guildId);
     const player = players.getOrCreate(guildId);
 
-    // 1. Empty queue (0 tracks -> 1 page)
-    assertUniqueCustomIds(renderPlayerPanel(player.getSnapshot(), settings, { isControlChannel: true }).components);
+    // 1. Empty queue (0 tracks -> 1 page) + verify Embed section spacing
+    const idlePanel = renderPlayerPanel(player.getSnapshot(), settings, { isControlChannel: true });
+    assertUniqueCustomIds(idlePanel.components);
+    const idleEmbed = idlePanel.embeds[0].toJSON();
+    assert.ok(idleEmbed.description?.includes('\n\n'), 'Idle description blocks should be separated by a blank line');
+    assert.ok(idleEmbed.description?.endsWith('\n\u200B'), 'Idle description should end with spacer before fields');
+    assert.ok(idleEmbed.fields?.[0]?.value.endsWith('\n\u200B'), 'Playback params field should end with spacer before queue');
+
+    // Playing snapshot section spacing
+    const playingPanel = renderPlayerPanel(
+      {
+        ...player.getSnapshot(),
+        status: 'playing',
+        voiceChannelId: 'vc1',
+        voiceChannelName: 'Music',
+        currentTrack: makeTrack(0),
+        positionSec: 45,
+        durationSec: 180,
+      },
+      settings,
+      { isControlChannel: true },
+    );
+    assertUniqueCustomIds(playingPanel.components);
+    const playingEmbed = playingPanel.embeds[0].toJSON();
+    assert.ok(playingEmbed.description?.includes('\n\n'), 'Playing description blocks should be separated by a blank line');
+    assert.ok(playingEmbed.description?.endsWith('\n\u200B'), 'Playing description should end with spacer before fields');
+    assert.ok(playingEmbed.fields?.[0]?.value.endsWith('\n\u200B'), 'Playback params field should end with spacer before queue');
+
     assertUniqueCustomIds(buildEphemeralQueueManagerPayload(players, guildId, 0).components);
 
     // 2. Single page with items (3 tracks -> 1 page)

@@ -71,22 +71,22 @@ export function renderPlayerPanel(
       descLines.push(`⚠️ **頻道目前無聆聽者** — 將於 <t:${unix}:R> 自動退出語音頻道`);
     }
 
-    embed.setDescription(descLines.join('\n'));
+    embed.setDescription(`${descLines.join('\n\n')}\n\u200B`);
   } else {
     embed
       .setAuthor({ name: `${statusLabel}${snap.voiceChannelName ? ` • ${snap.voiceChannelName}` : ''}` })
       .setTitle('Discord Muse 音樂控制台')
       .setDescription(
         options.isControlChannel && settings.controlChannelDirectRequest
-          ? '目前沒有正在播放的歌曲。\n👇 **直接在此頻道輸入音樂連結或輸入歌名即可點歌！**'
-          : '目前沒有正在播放的歌曲。點擊下方「🔗 貼上連結點歌」或使用 `/play` 開始播放。',
+          ? '目前沒有正在播放的歌曲。\n\n👇 **直接在此頻道輸入音樂連結或輸入歌名即可點歌！**\n\u200B'
+          : '目前沒有正在播放的歌曲。\n\n點擊下方「🔗 貼上連結點歌」或使用 `/play` 開始播放。\n\u200B',
       );
 
     if (snap.emptyLeaveAt) {
       const unix = Math.floor(snap.emptyLeaveAt / 1000);
       embed.addFields({
         name: '⏳ 無人退出倒數',
-        value: `頻道目前無人，將於 <t:${unix}:R> 自動離開語音頻道。`,
+        value: `頻道目前無人，將於 <t:${unix}:R> 自動離開語音頻道。\n\u200B`,
       });
     }
   }
@@ -94,10 +94,10 @@ export function renderPlayerPanel(
   embed.addFields(
     {
       name: '🎛️ 播放參數',
-      value: [
+      value: `${[
         `音量：**${snap.volume}%**`,
         `循環：**${LOOP_LABELS[snap.loopMode]}**`,
-      ].join('　｜　'),
+      ].join('　｜　')}\n\u200B`,
     },
     {
       name: `📜 待播佇列 (${snap.queue.length} 首)`,
@@ -110,7 +110,7 @@ export function renderPlayerPanel(
                 (q, idx) =>
                   `\`${idx + 1}.\` 🎵 [${truncate(q.title, 48)}](${q.url}) \`[${formatDuration(q.durationSec)}]\``,
               )
-              .join('\n') + (snap.queue.length > 5 ? `\n*...還有 ${snap.queue.length - 5} 首，點擊「管理佇列」檢視或移除*` : ''),
+              .join('\n') + (snap.queue.length > 5 ? `\n\n*...還有 ${snap.queue.length - 5} 首，點擊「管理佇列」檢視或移除*` : ''),
     },
   );
 
