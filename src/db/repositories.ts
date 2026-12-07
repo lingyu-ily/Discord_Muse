@@ -133,6 +133,10 @@ export class AppDatabase {
       controlChannelId: row.control_channel_id ? String(row.control_channel_id) : null,
       controlMessageId: row.control_message_id ? String(row.control_message_id) : null,
       controlChannelDirectRequest: Boolean(row.control_channel_direct_request),
+      controlPanelRemoveReactions:
+        row.control_panel_remove_reactions === undefined
+          ? true
+          : Boolean(row.control_panel_remove_reactions),
       actionReplyMode: (row.action_reply_mode as ActionReplyMode) || 'ephemeral',
       actionReplyDeleteSec: Number(row.action_reply_delete_sec ?? 10),
       logChannelId: row.log_channel_id ? String(row.log_channel_id) : null,
@@ -159,6 +163,7 @@ export class AppDatabase {
           control_channel_id = ?,
           control_message_id = ?,
           control_channel_direct_request = ?,
+          control_panel_remove_reactions = ?,
           action_reply_mode = ?,
           action_reply_delete_sec = ?,
           log_channel_id = ?,
@@ -179,6 +184,7 @@ export class AppDatabase {
         next.controlChannelId,
         next.controlMessageId,
         next.controlChannelDirectRequest ? 1 : 0,
+        next.controlPanelRemoveReactions ? 1 : 0,
         next.actionReplyMode,
         Math.max(2, Math.min(300, Math.round(next.actionReplyDeleteSec))),
         next.logChannelId,

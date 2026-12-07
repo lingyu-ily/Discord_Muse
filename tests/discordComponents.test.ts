@@ -260,9 +260,16 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
       ),
       { expectEphemeral: true },
     );
-    assertValidV2Payload(toEphemeralV2(buildSettingsViewPayload(settings, globalSettings)), {
-      expectEphemeral: true,
-    });
+    const settingsCheck = assertValidV2Payload(
+      toEphemeralV2(buildSettingsViewPayload(settings, globalSettings)),
+      {
+        expectEphemeral: true,
+      },
+    );
+    assert.ok(
+      settingsCheck.allText.includes('移除播放控制面板反應：開啟'),
+      'Settings view should include controlPanelRemoveReactions status',
+    );
     assertValidV2Payload(
       buildActionLogPayload({
         id: 1,

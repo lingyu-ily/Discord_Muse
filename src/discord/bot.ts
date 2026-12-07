@@ -7,14 +7,19 @@ import {
   GuildMember,
   MessageFlags,
   ModalBuilder,
+  Partials,
   PermissionFlagsBits,
   TextInputBuilder,
   TextInputStyle,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
   type Message,
+  type MessageReaction,
   type ModalSubmitInteraction,
+  type PartialMessageReaction,
+  type PartialUser,
   type StringSelectMenuInteraction,
+  type User,
   type VoiceBasedChannel,
   type VoiceState,
 } from 'discord.js';
@@ -33,6 +38,7 @@ import {
   buildPlaylistPickerPayload,
   handlePlaylistPickerInteraction,
   playlistEntriesToTracks,
+  type PlaylistPickerSession,
 } from './interactions/playlistPicker.js';
 import {
   handleQueueManagerInteraction,
@@ -49,6 +55,25 @@ import {
   buildSettingsViewPayload,
 } from './views.js';
 
+export interface DeletableMessage {
+  delete(): Promise<unknown>;
+}
+
+export function schedulePairedDelete(
+  messages: Array<DeletableMessage | null | undefined>,
+  delayMs: number,
+  onBeforeDelete?: () => void,
+): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(() => {
+    onBeforeDelete?.();
+    for (const msg of messages) {
+      msg?.delete().catch(() => undefined);
+    }
+  }, delayMs);
+  timer.unref?.();
+  return timer;
+}
+
 interface SearchSession {
   userId: string;
   guildId: string;
@@ -61,6 +86,10 @@ export class DiscordBot {
   public readonly client: Client;
   private readonly playlistStore = new PlaylistPickerStore();
   private readonly searchSessions = new Map<string, SearchSession>();
+  private readonly controlPickerCleanups = new Map<
+    string,
+    { sourceMessage: Message; timeout: ReturnType<typeof setTimeout> }
+  >();
   private ready = false;
 
   constructor(
@@ -78,8 +107,10 @@ export class DiscordBot {
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildVoiceStates,
         GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.GuildMessageReactions,
         GatewayIntentBits.MessageContent,
       ],
+      partials: [Partials.Message, Partials.Channel, Partials.Reaction],
     });
 
     this.attachPlayerSystemLogs();
@@ -186,6 +217,10 @@ export class DiscordBot {
 
     this.client.on('messageCreate', (message) => {
       void this.handleControlChannelMessage(message);
+    });
+
+    this.client.on('messageReactionAdd', (reaction, user) => {
+      void this.handleControlPanelReaction(reaction, user);
     });
 
     this.client.on('interactionCreate', (interaction) => {
@@ -324,16 +359,18 @@ export class DiscordBot {
 
   // ==================== Control Channel Direct Link Input ====================
 
-  private async handleControlChannelMessage(message: Message): Promise<void> {
+  async handleControlChannelMessage(message: Message): Promise<void> {
     if (message.author.bot || !message.guild || !message.member) return;
     const settings = this.db.getGuildSettings(message.guild.id);
     if (!settings.controlChannelId || message.channel.id !== settings.controlChannelId) return;
     if (!settings.controlChannelDirectRequest) return;
 
     const query = message.content.trim();
-    // Delete user's raw input message so the control panel remains clean & anchored
-    await message.delete().catch(() => undefined);
-    if (!query) return;
+    if (!query) {
+      // No text query (e.g. image/sticker only): clean immediately since no notice will be sent
+      await message.delete().catch(() => undefined);
+      return;
+    }
 
     const guildId = message.guild.id;
     const actorName = message.member.displayName || message.author.username;
@@ -345,7 +382,12 @@ export class DiscordBot {
       if (analysis.isPlaylist) {
         const playlist = await this.ytdlp.inspectPlaylist(query);
         if (playlist.entries.length === 0) {
-          await this.sendTemporaryChannelNotice(message.channel, `❌ <@${message.author.id}> 此合輯連結中沒有可播放的曲目。`);
+          await this.sendTemporaryChannelNotice(
+            message.channel,
+            `❌ <@${message.author.id}> 此合輯連結中沒有可播放的曲目。`,
+            8,
+            message,
+          );
           return;
         }
         const session = this.playlistStore.create({
@@ -359,9 +401,12 @@ export class DiscordBot {
         const payload = buildPlaylistPickerPayload(session, 0);
         if ('send' in message.channel) {
           const sent = await message.channel.send(payload);
-          setTimeout(() => {
-            sent.delete().catch(() => undefined);
-          }, 120_000).unref?.();
+          const timeout = schedulePairedDelete([sent, message], 120_000, () => {
+            this.controlPickerCleanups.delete(session.id);
+          });
+          this.controlPickerCleanups.set(session.id, { sourceMessage: message, timeout });
+        } else {
+          await message.delete().catch(() => undefined);
         }
         return;
       }
@@ -386,31 +431,86 @@ export class DiscordBot {
           message.channel,
           `✅ <@${message.author.id}> 已加入佇列：**${truncate(track.title, 70)}** \`[${formatDuration(track.durationSec)}]\`（背景緩存中）`,
           Math.min(10, settings.actionReplyDeleteSec),
+          message,
         );
       } else {
-        await this.sendTemporaryChannelNotice(message.channel, `⚠️ <@${message.author.id}> 佇列已達上限。`);
+        await this.sendTemporaryChannelNotice(
+          message.channel,
+          `⚠️ <@${message.author.id}> 佇列已達上限。`,
+          8,
+          message,
+        );
       }
     } catch (err) {
       await this.sendTemporaryChannelNotice(
         message.channel,
         `❌ <@${message.author.id}> 點歌失敗：${(err as Error).message}`,
+        8,
+        message,
       );
     }
+  }
+
+  async handleControlPanelReaction(
+    reaction: MessageReaction | PartialMessageReaction,
+    user: User | PartialUser,
+  ): Promise<void> {
+    if (this.client.user?.id && user.id === this.client.user.id) return;
+    const guildId = reaction.message.guildId;
+    if (!guildId) return;
+
+    const settings = this.db.getGuildSettings(guildId);
+    if (!settings.controlPanelRemoveReactions) return;
+    if (!settings.controlChannelId || !settings.controlMessageId) return;
+    if (
+      reaction.message.channelId !== settings.controlChannelId ||
+      reaction.message.id !== settings.controlMessageId
+    ) {
+      return;
+    }
+
+    await reaction.remove().catch(() => undefined);
   }
 
   private async sendTemporaryChannelNotice(
     channel: Message['channel'],
     content: string,
     seconds = 8,
+    linkedMessage?: Message,
   ): Promise<void> {
-    if (!('send' in channel)) return;
+    if (!('send' in channel)) {
+      await linkedMessage?.delete().catch(() => undefined);
+      return;
+    }
     try {
       const msg = await channel.send(buildV2NoticePayload(content));
-      setTimeout(() => {
-        msg.delete().catch(() => undefined);
-      }, seconds * 1000).unref?.();
+      schedulePairedDelete([msg, linkedMessage], seconds * 1000);
     } catch {
-      // ignore
+      await linkedMessage?.delete().catch(() => undefined);
+    }
+  }
+
+  private scheduleControlPickerCleanup(
+    sessionId: string,
+    guildId: string,
+    interaction: ButtonInteraction | StringSelectMenuInteraction,
+    delayMs = 6000,
+  ): void {
+    const pending = this.controlPickerCleanups.get(sessionId);
+    if (pending) {
+      clearTimeout(pending.timeout);
+      this.controlPickerCleanups.delete(sessionId);
+    }
+
+    const settings = this.db.getGuildSettings(guildId);
+    if (
+      settings.controlChannelId &&
+      interaction.channelId === settings.controlChannelId &&
+      !interaction.message.flags.has(MessageFlags.Ephemeral)
+    ) {
+      schedulePairedDelete([interaction.message, pending?.sourceMessage], delayMs);
+    } else if (pending?.sourceMessage) {
+      pending.sourceMessage.delete().catch(() => undefined);
     }
   }
 
@@ -425,8 +525,11 @@ export class DiscordBot {
       if (interaction.isButton()) {
         if (await handleQueueManagerInteraction(interaction, this.players, this.actionLogs)) return;
         if (
-          await handlePlaylistPickerInteraction(interaction, this.playlistStore, (sess, entries, inter) =>
-            this.enqueuePlaylistSelection(sess, entries, inter),
+          await handlePlaylistPickerInteraction(
+            interaction,
+            this.playlistStore,
+            (sess, entries, inter) => this.enqueuePlaylistSelection(sess, entries, inter),
+            (sess, inter) => this.scheduleControlPickerCleanup(sess.id, sess.guildId, inter),
           )
         ) {
           return;
@@ -437,8 +540,11 @@ export class DiscordBot {
       if (interaction.isStringSelectMenu()) {
         if (await handleQueueManagerInteraction(interaction, this.players, this.actionLogs)) return;
         if (
-          await handlePlaylistPickerInteraction(interaction, this.playlistStore, (sess, entries, inter) =>
-            this.enqueuePlaylistSelection(sess, entries, inter),
+          await handlePlaylistPickerInteraction(
+            interaction,
+            this.playlistStore,
+            (sess, entries, inter) => this.enqueuePlaylistSelection(sess, entries, inter),
+            (sess, inter) => this.scheduleControlPickerCleanup(sess.id, sess.guildId, inter),
           )
         ) {
           return;
@@ -470,7 +576,7 @@ export class DiscordBot {
   }
 
   private async enqueuePlaylistSelection(
-    session: { guildId: string; userId: string; userName: string; voiceChannelId: string; playlist: { title: string; source: string } },
+    session: PlaylistPickerSession,
     entries: PlaylistEntry[],
     interaction: ButtonInteraction | StringSelectMenuInteraction,
   ): Promise<void> {
@@ -504,17 +610,8 @@ export class DiscordBot {
       buildV2NoticePayload(`✅ ${summary}（已排程背景預先緩存）`, 'success'),
     );
 
-    // If this picker lived inside the dedicated control channel as a normal message, clean it up after 6s
-    const settings = this.db.getGuildSettings(session.guildId);
-    if (
-      settings.controlChannelId &&
-      interaction.channelId === settings.controlChannelId &&
-      !interaction.message.flags.has(MessageFlags.Ephemeral)
-    ) {
-      setTimeout(() => {
-        interaction.message.delete().catch(() => undefined);
-      }, 6000).unref?.();
-    }
+    // If this picker lived inside the dedicated control channel as a normal message, clean it & source link up after 6s
+    this.scheduleControlPickerCleanup(session.id, session.guildId, interaction);
   }
 
   // ==================== Player Panel Buttons & Modal ====================
@@ -1143,12 +1240,14 @@ export class DiscordBot {
       const logChannel = interaction.options.getChannel('log_channel');
       const logEnabled = interaction.options.getBoolean('log_enabled');
       const directReq = interaction.options.getBoolean('control_direct_request');
+      const removeReactions = interaction.options.getBoolean('control_remove_reactions');
 
       if (replyMode !== null) patch.actionReplyMode = replyMode;
       if (deleteSec !== null) patch.actionReplyDeleteSec = deleteSec;
       if (logChannel) patch.logChannelId = logChannel.id;
       if (logEnabled !== null) patch.logEnabled = logEnabled;
       if (directReq !== null) patch.controlChannelDirectRequest = directReq;
+      if (removeReactions !== null) patch.controlPanelRemoveReactions = removeReactions;
 
       this.db.updateGuildSettings(guildId, patch);
       this.panelManager.scheduleRefresh(guildId, 200);

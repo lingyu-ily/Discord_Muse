@@ -100,6 +100,9 @@ export class ControlPanelManager {
           await fetchedMsg.edit(
             isLegacyMessage ? { content: null, embeds: [], ...payload } : payload,
           );
+          if (settings.controlPanelRemoveReactions && fetchedMsg.reactions.cache.size > 0) {
+            await fetchedMsg.reactions.removeAll().catch(() => undefined);
+          }
           this.lastRenderedAt.set(guildId, Date.now());
           return;
         } catch {

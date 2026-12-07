@@ -42,6 +42,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
         body: JSON.stringify({
           controlChannelId: settings.controlChannelId,
           controlChannelDirectRequest: settings.controlChannelDirectRequest,
+          controlPanelRemoveReactions: settings.controlPanelRemoveReactions,
           actionReplyMode: settings.actionReplyMode,
           actionReplyDeleteSec: settings.actionReplyDeleteSec,
           logChannelId: settings.logChannelId,
@@ -116,7 +117,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
         </div>
 
         <div className="grid md:grid-cols-2 gap-4">
-          <div>
+          <div className="md:col-span-2">
             <label className="block text-xs text-slate-400 mb-1.5">控制面板文字頻道</label>
             <div className="flex gap-2">
               <select
@@ -143,10 +144,10 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
             </div>
           </div>
 
-          <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3">
+          <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3 cursor-pointer">
             <div>
               <div className="text-sm font-medium text-white">控制頻道直接貼入連結點歌</div>
-              <div className="text-xs text-slate-400">在該頻道底部輸入欄直接貼連結或歌名即自動加入並清理原訊息</div>
+              <div className="text-xs text-slate-400">在該頻道底部輸入欄直接貼連結或歌名即自動加入，並於提示移除時同步清理原訊息</div>
             </div>
             <input
               type="checkbox"
@@ -154,7 +155,20 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
               onChange={(e) => update('controlChannelDirectRequest', e.target.checked)}
               className="h-5 w-5 accent-indigo-500 cursor-pointer"
             />
-          </div>
+          </label>
+
+          <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3 cursor-pointer">
+            <div>
+              <div className="text-sm font-medium text-white">自動移除播放控制面板反應</div>
+              <div className="text-xs text-slate-400">自動移除使用者對控制面板訊息按的表情符號反應，保持面板整潔</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.controlPanelRemoveReactions}
+              onChange={(e) => update('controlPanelRemoveReactions', e.target.checked)}
+              className="h-5 w-5 accent-indigo-500 cursor-pointer"
+            />
+          </label>
         </div>
       </section>
 

@@ -220,6 +220,10 @@ export async function handlePlaylistPickerInteraction(
     entries: PlaylistEntry[],
     interaction: ButtonInteraction | StringSelectMenuInteraction,
   ) => Promise<void>,
+  onCancel?: (
+    session: PlaylistPickerSession,
+    interaction: ButtonInteraction | StringSelectMenuInteraction,
+  ) => Promise<void> | void,
 ): Promise<boolean> {
   if (!interaction.customId.startsWith('plpick:')) return false;
 
@@ -247,6 +251,7 @@ export async function handlePlaylistPickerInteraction(
   if (action === 'cancel') {
     store.delete(session.id);
     await interaction.update(buildV2NoticePayload('❌ 已取消加入合輯。', 'idle'));
+    await onCancel?.(session, interaction);
     return true;
   }
 

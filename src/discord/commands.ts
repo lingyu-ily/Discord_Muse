@@ -190,6 +190,11 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
             opt
               .setName('control_direct_request')
               .setDescription('是否允許在控制頻道底部輸入欄直接貼入連結點歌'),
+          )
+          .addBooleanOption((opt) =>
+            opt
+              .setName('control_remove_reactions')
+              .setDescription('是否自動移除使用者對播放控制面板按的表情符號反應'),
           ),
       )
       .addSubcommand((sub) =>

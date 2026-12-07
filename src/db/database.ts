@@ -25,6 +25,7 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       control_channel_id TEXT,
       control_message_id TEXT,
       control_channel_direct_request INTEGER NOT NULL DEFAULT 1,
+      control_panel_remove_reactions INTEGER NOT NULL DEFAULT 1,
       action_reply_mode TEXT NOT NULL DEFAULT 'ephemeral',
       action_reply_delete_sec INTEGER NOT NULL DEFAULT 10,
       log_channel_id TEXT,
@@ -79,6 +80,15 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       updated_at INTEGER NOT NULL
     );
   `);
+
+  const guildCols = db
+    .prepare('PRAGMA table_info(guild_settings)')
+    .all() as Array<{ name: string }>;
+  if (!guildCols.some((c) => c.name === 'control_panel_remove_reactions')) {
+    db.exec(
+      'ALTER TABLE guild_settings ADD COLUMN control_panel_remove_reactions INTEGER NOT NULL DEFAULT 1',
+    );
+  }
 
   return db;
 }

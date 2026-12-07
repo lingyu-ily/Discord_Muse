@@ -156,6 +156,7 @@ export function buildSettingsViewPayload(
           '**📺 播放控制與紀錄頻道**',
           `控制頻道：${s.controlChannelId ? `<#${s.controlChannelId}>` : '未設定'}`,
           `控制頻道直接貼連結點歌：${s.controlChannelDirectRequest ? '開啟' : '關閉'}`,
+          `移除播放控制面板反應：${s.controlPanelRemoveReactions ? '開啟' : '關閉'}`,
           `操作回饋模式：\`${s.actionReplyMode}\`（自刪 ${s.actionReplyDeleteSec}s）`,
           `操作紀錄頻道：${s.logChannelId ? `<#${s.logChannelId}>` : '未設定'}（${s.logEnabled ? '開啟' : '關閉'}）`,
         ].join('\n'),

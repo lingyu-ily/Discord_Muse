@@ -45,6 +45,7 @@ export interface WebServerDeps {
 const guildSettingsPatchSchema = z.object({
   controlChannelId: z.string().nullable().optional(),
   controlChannelDirectRequest: z.boolean().optional(),
+  controlPanelRemoveReactions: z.boolean().optional(),
   actionReplyMode: z.enum(['ephemeral', 'channel', 'channel_autodelete', 'silent']).optional(),
   actionReplyDeleteSec: z.number().int().min(2).max(300).optional(),
   logChannelId: z.string().nullable().optional(),

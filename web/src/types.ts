@@ -81,6 +81,7 @@ export interface GuildSettings {
   controlChannelId: string | null;
   controlMessageId: string | null;
   controlChannelDirectRequest: boolean;
+  controlPanelRemoveReactions: boolean;
   actionReplyMode: ActionReplyMode;
   actionReplyDeleteSec: number;
   logChannelId: string | null;

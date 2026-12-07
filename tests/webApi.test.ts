@@ -91,6 +91,7 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
         emptyChannelTimeoutSec: 90,
         actionReplyMode: 'channel_autodelete',
         voiceStatusEnabled: true,
+        controlPanelRemoveReactions: false,
       }),
     });
     assert.equal(putGuild.status, 200);
@@ -99,6 +100,7 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
     assert.equal(guildSettings.normalizeTargetLufs, -12);
     assert.equal(guildSettings.emptyChannelTimeoutSec, 90);
     assert.equal(guildSettings.actionReplyMode, 'channel_autodelete');
+    assert.equal(guildSettings.controlPanelRemoveReactions, false);
 
     // 6. Bearer token also authorizes global RPC settings update
     const putGlobal = await fetch(`${baseUrl}/api/global/settings`, {
