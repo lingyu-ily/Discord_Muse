@@ -9,6 +9,7 @@ export class BinaryManager {
   private resolvedYtdlp: string | null = null;
   private resolvedFfmpeg: string | null = null;
   private downloadingYtdlp: Promise<string> | null = null;
+  private readonly tmpDir: string;
 
   constructor(
     private readonly binDir: string,
@@ -16,11 +17,45 @@ export class BinaryManager {
     private readonly configuredFfmpeg: string = '',
   ) {
     fs.mkdirSync(this.binDir, { recursive: true });
+    this.tmpDir = path.join(path.dirname(this.binDir), 'tmp');
+    fs.mkdirSync(this.tmpDir, { recursive: true });
+    this.cleanupStalePyInstallerDirs();
   }
 
-  private isExecutableAvailable(cmd: string, args: string[] = ['--version']): boolean {
+  /**
+   * Returns an environment object with TMPDIR/TEMP/TMP redirected to `data/tmp`.
+   * Prevents PyInstaller-based yt-dlp_linux from failing with `decompression resulted in return code -1`
+   * inside Pterodactyl / Calagopus containers where `/tmp` is a tiny or restricted tmpfs.
+   */
+  getYtdlpEnv(): NodeJS.ProcessEnv {
+    fs.mkdirSync(this.tmpDir, { recursive: true });
+    return {
+      ...process.env,
+      TMPDIR: this.tmpDir,
+      TEMP: this.tmpDir,
+      TMP: this.tmpDir,
+    };
+  }
+
+  private cleanupStalePyInstallerDirs(): void {
     try {
-      const res = spawnSync(cmd, args, { stdio: 'ignore', timeout: 5000 });
+      for (const name of fs.readdirSync(this.tmpDir)) {
+        if (name.startsWith('_MEI')) {
+          fs.rmSync(path.join(this.tmpDir, name), { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+
+  private isExecutableAvailable(
+    cmd: string,
+    args: string[] = ['--version'],
+    env: NodeJS.ProcessEnv = process.env,
+  ): boolean {
+    try {
+      const res = spawnSync(cmd, args, { stdio: 'ignore', timeout: 15_000, env });
       return res.status === 0;
     } catch {
       return false;
@@ -58,7 +93,9 @@ export class BinaryManager {
   async resolveYtdlp(): Promise<string> {
     if (this.resolvedYtdlp) return this.resolvedYtdlp;
 
-    if (this.configuredYtdlp && this.isExecutableAvailable(this.configuredYtdlp)) {
+    const ytdlpEnv = this.getYtdlpEnv();
+
+    if (this.configuredYtdlp && this.isExecutableAvailable(this.configuredYtdlp, ['--version'], ytdlpEnv)) {
       this.resolvedYtdlp = this.configuredYtdlp;
       return this.resolvedYtdlp;
     }
@@ -66,12 +103,12 @@ export class BinaryManager {
     const isWin = process.platform === 'win32';
     const localBin = path.join(this.binDir, isWin ? 'yt-dlp.exe' : 'yt-dlp');
 
-    if (fs.existsSync(localBin) && this.isExecutableAvailable(localBin)) {
+    if (fs.existsSync(localBin) && this.isExecutableAvailable(localBin, ['--version'], ytdlpEnv)) {
       this.resolvedYtdlp = localBin;
       return this.resolvedYtdlp;
     }
 
-    if (this.isExecutableAvailable('yt-dlp')) {
+    if (this.isExecutableAvailable('yt-dlp', ['--version'], ytdlpEnv)) {
       this.resolvedYtdlp = 'yt-dlp';
       return this.resolvedYtdlp;
     }

@@ -14,7 +14,7 @@
     "Node.js 22": "ghcr.io/pterodactyl/yolks:nodejs_22"
   },
   "file_denylist": [],
-  "startup": "if [ \"{{AUTO_UPDATE}}\" = \"1\" ] && [ -d .git ]; then git pull && npm install && npm --prefix web install && npm run build; fi; if [ -f node_modules/ffmpeg-static/install.js ] && [ ! -f node_modules/ffmpeg-static/ffmpeg ]; then node node_modules/ffmpeg-static/install.js; fi; WEB_PORT={{SERVER_PORT}} node dist/index.js",
+  "startup": "mkdir -p data/tmp; if [ \"{{AUTO_UPDATE}}\" = \"1\" ] && [ -d .git ]; then git pull && npm install && npm --prefix web install && npm run build; fi; if [ -f node_modules/ffmpeg-static/install.js ] && [ ! -f node_modules/ffmpeg-static/ffmpeg ]; then node node_modules/ffmpeg-static/install.js; fi; TMPDIR=/home/container/data/tmp WEB_PORT={{SERVER_PORT}} node dist/index.js",
   "config": {
     "files": "{}",
     "startup": "{\r\n    \"done\": \"Discord Muse is ready\"\r\n}",

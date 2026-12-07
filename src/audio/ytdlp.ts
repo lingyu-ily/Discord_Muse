@@ -30,7 +30,7 @@ export class YtDlpService {
   ) {}
 
   private buildCommonArgs(): string[] {
-    const args = ['--no-warnings', '--no-call-home', '--ignore-errors'];
+    const args = ['--no-warnings', '--ignore-errors'];
     const cookies = this.getCookiesPath().trim();
     if (cookies && fs.existsSync(cookies)) {
       args.push('--cookies', cookies);
@@ -43,7 +43,10 @@ export class YtDlpService {
     const fullArgs = [...this.buildCommonArgs(), ...args];
 
     return new Promise((resolve, reject) => {
-      const proc = spawn(bin, fullArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const proc = spawn(bin, fullArgs, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: this.binaries.getYtdlpEnv(),
+      });
       let stdout = '';
       let stderr = '';
       const timer = setTimeout(() => {
@@ -252,7 +255,10 @@ export class YtDlpService {
     ];
 
     await new Promise<void>((resolve, reject) => {
-      const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const proc = spawn(bin, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: this.binaries.getYtdlpEnv(),
+      });
       let stderr = '';
 
       const handleChunk = (chunk: Buffer) => {
@@ -323,7 +329,10 @@ export class YtDlpService {
     ];
 
     return new Promise((resolve, reject) => {
-      const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const proc = spawn(bin, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: this.binaries.getYtdlpEnv(),
+      });
       let stdout = '';
       let stderr = '';
       proc.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf8')));
