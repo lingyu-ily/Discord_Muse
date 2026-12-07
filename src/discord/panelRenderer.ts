@@ -13,21 +13,6 @@ const LOOP_LABELS: Record<LoopMode, string> = {
   track: '單曲循環',
 };
 
-function cacheBadge(state: string, progress: number): string {
-  switch (state) {
-    case 'cached':
-      return '💾 已緩存';
-    case 'downloading':
-      return `⏳ 緩存中 ${progress}%`;
-    case 'queued':
-      return '📥 排隊緩存';
-    case 'failed':
-      return '⚠️ 串流模式';
-    default:
-      return '☁️ 待機';
-  }
-}
-
 export function renderPlayerPanel(
   snap: GuildPlayerSnapshot,
   settings: GuildSettings,
@@ -106,18 +91,13 @@ export function renderPlayerPanel(
     }
   }
 
-  const normText = snap.normalizeVolume ? `開啟 (${snap.normalizeTargetLufs} LUFS)` : '關閉';
   embed.addFields(
     {
       name: '🎛️ 播放參數',
       value: [
         `音量：**${snap.volume}%**`,
         `循環：**${LOOP_LABELS[snap.loopMode]}**`,
-        `標準化音量：**${normText}**`,
-        track ? `緩存：**${cacheBadge(track.cacheState, track.cacheProgress)}**` : null,
-      ]
-        .filter(Boolean)
-        .join('　｜　'),
+      ].join('　｜　'),
     },
     {
       name: `📜 待播佇列 (${snap.queue.length} 首)`,
@@ -126,10 +106,10 @@ export function renderPlayerPanel(
           ? '*佇列目前為空*'
           : snap.queue
               .slice(0, 5)
-              .map((q, idx) => {
-                const icon = q.cacheState === 'cached' ? '💾' : q.cacheState === 'downloading' ? '⏳' : '🎵';
-                return `\`${idx + 1}.\` ${icon} [${truncate(q.title, 48)}](${q.url}) \`[${formatDuration(q.durationSec)}]\``;
-              })
+              .map(
+                (q, idx) =>
+                  `\`${idx + 1}.\` 🎵 [${truncate(q.title, 48)}](${q.url}) \`[${formatDuration(q.durationSec)}]\``,
+              )
               .join('\n') + (snap.queue.length > 5 ? `\n*...還有 ${snap.queue.length - 5} 首，點擊「管理佇列」檢視或移除*` : ''),
     },
   );
