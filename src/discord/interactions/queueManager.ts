@@ -32,7 +32,7 @@ export function buildEphemeralQueueManagerPayload(
 
   const embed = new EmbedBuilder()
     .setColor(0x6366f1)
-    .setTitle(`🗂️ 佇列管理（僅你可見）— 共 ${queue.length} 首`)
+    .setTitle(`🗂️ 佇列管理— 共 ${queue.length} 首`)
     .setDescription(
       [
         notice ? `> ${notice}\n` : '',
