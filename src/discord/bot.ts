@@ -714,6 +714,84 @@ export class DiscordBot {
       return;
     }
 
+    if (action === 'join') {
+      const player = this.players.getOrCreate(guildId);
+      if (player.getVoiceChannelId()) {
+        const currentName = player.getSnapshot().voiceChannelName;
+        this.panelManager.scheduleRefresh(guildId, 100);
+        await interaction.reply(
+          toEphemeralV2(
+            buildV2NoticePayload(
+              currentName ? `ℹ️ 機器人已在語音頻道：**${currentName}**` : 'ℹ️ 機器人已在語音頻道中。',
+              'info',
+            ),
+          ),
+        );
+        return;
+      }
+
+      const voiceChannel = member.voice.channel;
+      if (!voiceChannel) {
+        await interaction.reply(
+          toEphemeralV2(
+            buildV2NoticePayload('⚠️ 請先加入一個語音頻道再操作音樂播放。', 'warning'),
+          ),
+        );
+        return;
+      }
+
+      if (typeof voiceChannel.joinable === 'boolean' && !voiceChannel.joinable) {
+        await interaction.reply(
+          toEphemeralV2(
+            buildV2NoticePayload(
+              `⚠️ 機器人沒有權限加入語音頻道：**${voiceChannel.name}**（或頻道人數已滿）。`,
+              'warning',
+            ),
+          ),
+        );
+        return;
+      }
+
+      const settings = this.db.getGuildSettings(guildId);
+      const deferEphemeral =
+        settings.actionReplyMode === 'ephemeral' || settings.actionReplyMode === 'silent';
+      await interaction.deferReply(deferEphemeral ? { flags: MessageFlags.Ephemeral } : undefined);
+
+      if (player.getVoiceChannelId()) {
+        const currentName = player.getSnapshot().voiceChannelName;
+        await this.actionLogs.replyFeedback(
+          interaction,
+          guildId,
+          currentName ? `ℹ️ 機器人已在語音頻道：**${currentName}**` : 'ℹ️ 機器人已在語音頻道中。',
+          { forceEphemeral: true },
+        );
+        return;
+      }
+
+      await player.join({
+        channelId: voiceChannel.id,
+        channelName: voiceChannel.name,
+        adapterCreator: member.guild.voiceAdapterCreator,
+        humanCount: this.countHumansInChannel(voiceChannel),
+      });
+
+      const actorName = member.displayName || interaction.user.username;
+      await this.actionLogs.log({
+        guildId,
+        actorId: interaction.user.id,
+        actorName,
+        source: 'discord',
+        action: '加入語音頻道',
+        details: `已加入語音頻道 ${voiceChannel.name}`,
+      });
+      await this.actionLogs.replyFeedback(
+        interaction,
+        guildId,
+        `🔊 已加入語音頻道：**${voiceChannel.name}**`,
+      );
+      return;
+    }
+
     const permErr = this.checkControlPermission(member, guildId);
     if (permErr) {
       await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));

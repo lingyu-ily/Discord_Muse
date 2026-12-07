@@ -88,7 +88,7 @@ export function renderPlayerPanel(
     }
   } else {
     const idleLines = [
-      `-# ${statusLabel}${snap.voiceChannelName ? ` • ${snap.voiceChannelName}` : ''}`,
+      `-# ${statusLabel} • ${snap.voiceChannelName ?? '未連線語音頻道'}`,
       '### Discord Muse 音樂控制台',
       options.isControlChannel && settings.controlChannelDirectRequest
         ? '目前沒有正在播放的歌曲。\n👇 **直接在此頻道輸入音樂連結或輸入歌名即可點歌！**'
@@ -138,6 +138,16 @@ export function renderPlayerPanel(
     .addTextDisplayComponents(
       createTextDisplay(`**📜 待播佇列 (${snap.queue.length} 首)**\n${queueContent}`),
     );
+
+  const joinRow = !snap.voiceChannelId
+    ? new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId('player:join')
+          .setEmoji('🔊')
+          .setLabel('加入語音頻道')
+          .setStyle(ButtonStyle.Success),
+      )
+    : null;
 
   const canStartDefault =
     Boolean(snap.voiceChannelId) &&
@@ -211,9 +221,11 @@ export function renderPlayerPanel(
       : '💡 點擊「管理佇列」可開啟移除選單 • 支援合輯選單';
   const updatedUnix = Math.floor(Date.now() / 1000);
 
+  const actionRows = joinRow ? [joinRow, row1, row2] : [row1, row2];
+
   container
     .addSeparatorComponents(createDivider(true))
-    .addActionRowComponents(row1, row2)
+    .addActionRowComponents(...actionRows)
     .addTextDisplayComponents(createTextDisplay(`-# ${footerText} • <t:${updatedUnix}:T>`));
 
   return toV2Payload(container);

@@ -153,13 +153,30 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     const globalSettings = db.getGlobalSettings();
     const player = players.getOrCreate(guildId);
 
-    // 1. Idle control panel (no thumbnail -> no Section)
+    // 1. Idle & disconnected control panel (no thumbnail -> no Section, shows join button)
     const idlePanel = renderPlayerPanel(player.getSnapshot(), settings, { isControlChannel: true });
     const idleCheck = assertValidV2Payload(idlePanel);
     assert.equal(idleCheck.hasSection, false, 'Idle panel should not create an empty Section');
     assert.equal(idleCheck.hasThumbnail, false);
     assert.ok(!idleCheck.allText.includes('\u200B'), 'V2 panel should use SeparatorBuilder instead of \\u200B hacks');
-    assert.equal(idleCheck.customIds.size, 10, 'Control panel should expose all 10 player buttons');
+    assert.ok(idleCheck.allText.includes('未連線語音頻道'), 'Disconnected idle panel should display voice status');
+    assert.equal(idleCheck.customIds.size, 11, 'Disconnected control panel should expose join button plus 10 player buttons');
+    assert.equal(idleCheck.customIds.has('player:join'), true, 'Disconnected control panel should include player:join button');
+
+    // 1b. Idle & connected control panel (hides join button)
+    const connectedIdlePanel = renderPlayerPanel(
+      {
+        ...player.getSnapshot(),
+        voiceChannelId: 'vc1',
+        voiceChannelName: 'Music',
+      },
+      settings,
+      { isControlChannel: true },
+    );
+    const connectedIdleCheck = assertValidV2Payload(connectedIdlePanel);
+    assert.equal(connectedIdleCheck.customIds.size, 10, 'Connected idle control panel should expose 10 player buttons');
+    assert.equal(connectedIdleCheck.customIds.has('player:join'), false, 'Connected idle control panel should hide player:join button');
+    assert.ok(connectedIdleCheck.allText.includes('Music'));
 
     // 2. Playing control panel WITH thumbnail -> uses Section + Thumbnail accessory
     const playingWithThumb = renderPlayerPanel(
@@ -179,6 +196,8 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     const thumbCheck = assertValidV2Payload(playingWithThumb);
     assert.equal(thumbCheck.hasSection, true, 'Playing panel with thumbnail should render a Section');
     assert.equal(thumbCheck.hasThumbnail, true, 'Playing panel with thumbnail should attach Thumbnail accessory');
+    assert.equal(thumbCheck.customIds.size, 10, 'Connected playing panel should expose 10 player buttons');
+    assert.equal(thumbCheck.customIds.has('player:join'), false, 'Connected playing panel should hide player:join button');
 
     // 3. Playing control panel WITHOUT thumbnail -> avoids accessory-less Section
     const playingNoThumb = renderPlayerPanel(
@@ -196,6 +215,8 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     );
     const noThumbCheck = assertValidV2Payload(playingNoThumb);
     assert.equal(noThumbCheck.hasSection, false, 'Playing panel without thumbnail must not render Section without accessory');
+    assert.equal(noThumbCheck.customIds.size, 10);
+    assert.equal(noThumbCheck.customIds.has('player:join'), false);
 
     // 4. Ephemeral queue manager across empty, single-page, and multi-page queues
     assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 0));

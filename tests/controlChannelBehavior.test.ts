@@ -489,3 +489,139 @@ test('Control panel reaction removal respects guild setting, partials, and panel
     cleanup();
   }
 });
+
+test('Player panel join button handles missing voice, joinable check, successful join, and stale clicks', async () => {
+  const harness = createTestHarness();
+  const { db, players, bot, cleanup } = harness;
+
+  try {
+    const guildId = 'g-join-btn';
+    const player = players.getOrCreate(guildId);
+    const joinCalls: Array<{ channelId: string; channelName: string; humanCount: number }> = [];
+    let connectedChannelId: string | null = null;
+    let connectedChannelName: string | null = null;
+
+    (player as any).getVoiceChannelId = () => connectedChannelId;
+    const origGetSnapshot = player.getSnapshot.bind(player);
+    (player as any).getSnapshot = () => ({
+      ...origGetSnapshot(),
+      voiceChannelId: connectedChannelId,
+      voiceChannelName: connectedChannelName,
+    });
+    (player as any).join = async (target: {
+      channelId: string;
+      channelName: string;
+      humanCount: number;
+    }) => {
+      joinCalls.push({
+        channelId: target.channelId,
+        channelName: target.channelName,
+        humanCount: target.humanCount,
+      });
+      connectedChannelId = target.channelId;
+      connectedChannelName = target.channelName;
+    };
+
+    const extractPayloadText = (payload: any): string => {
+      const json = payload.components[0].toJSON();
+      return (json.components ?? [])
+        .map((c: any) => c.content ?? '')
+        .join('\n');
+    };
+
+    const makeJoinInteraction = (voiceChannel: any) => {
+      const replies: any[] = [];
+      const edits: any[] = [];
+      const deferArgs: any[] = [];
+      const interaction: any = {
+        deferred: false,
+        replied: false,
+        customId: 'player:join',
+        guildId,
+        channelId: 'ch-ctrl',
+        user: { id: 'user-1', username: 'alice' },
+        member: {
+          displayName: 'Alice',
+          guild: { id: guildId, voiceAdapterCreator: {} },
+          voice: { channel: voiceChannel },
+          permissions: { has: () => false },
+          roles: { cache: new Map() },
+        },
+        isChatInputCommand: () => false,
+        isButton: () => true,
+        isStringSelectMenu: () => false,
+        isModalSubmit: () => false,
+        isRepliable: () => true,
+        deferReply: async (opts?: any) => {
+          interaction.deferred = true;
+          deferArgs.push(opts);
+        },
+        reply: async (payload: any) => {
+          interaction.replied = true;
+          replies.push(payload);
+          return payload;
+        },
+        editReply: async (payload: any) => {
+          edits.push(payload);
+          return { delete: async () => undefined };
+        },
+      };
+      return { interaction, replies, edits, deferArgs };
+    };
+
+    // 1. User not in any voice channel -> ephemeral warning, does not join
+    const noVoice = makeJoinInteraction(null);
+    await (bot as any).handleInteraction(noVoice.interaction);
+    assert.equal(joinCalls.length, 0);
+    assert.equal(noVoice.replies.length, 1);
+    assert.ok(noVoice.replies[0].flags.includes(MessageFlags.Ephemeral));
+    assert.ok(extractPayloadText(noVoice.replies[0]).includes('請先加入一個語音頻道'));
+
+    // 2. Voice channel not joinable -> ephemeral warning, does not join
+    const unjoinable = makeJoinInteraction({
+      id: 'vc-locked',
+      name: 'Locked Room',
+      joinable: false,
+      members: new Map([['user-1', { user: { bot: false } }]]),
+    });
+    await (bot as any).handleInteraction(unjoinable.interaction);
+    assert.equal(joinCalls.length, 0);
+    assert.equal(unjoinable.replies.length, 1);
+    assert.ok(extractPayloadText(unjoinable.replies[0]).includes('沒有權限加入語音頻道'));
+
+    // 3. User in joinable voice channel -> defers ephemerally, joins, logs, replies feedback
+    const joinable = makeJoinInteraction({
+      id: 'vc-1',
+      name: 'Music Room',
+      joinable: true,
+      members: new Map([
+        ['user-1', { user: { bot: false } }],
+        ['bot-1', { user: { bot: true } }],
+      ]),
+    });
+    await (bot as any).handleInteraction(joinable.interaction);
+    assert.equal(joinable.deferArgs.length, 1);
+    assert.equal(joinable.deferArgs[0]?.flags, MessageFlags.Ephemeral);
+    assert.deepEqual(joinCalls, [{ channelId: 'vc-1', channelName: 'Music Room', humanCount: 1 }]);
+    assert.equal(joinable.edits.length, 1);
+    assert.ok(extractPayloadText(joinable.edits[0]).includes('已加入語音頻道：**Music Room**'));
+
+    const logs = db.listActionLogs(guildId, 10);
+    assert.ok(logs.some((l) => l.action === '加入語音頻道' && l.details.includes('Music Room')));
+
+    // 4. Stale button click after bot is already in a voice channel -> info notice, does not rejoin
+    const stale = makeJoinInteraction({
+      id: 'vc-2',
+      name: 'Other Room',
+      joinable: true,
+      members: new Map([['user-1', { user: { bot: false } }]]),
+    });
+    await (bot as any).handleInteraction(stale.interaction);
+    assert.equal(joinCalls.length, 1, 'Should not call player.join again when already connected');
+    assert.equal(stale.replies.length, 1);
+    assert.ok(stale.replies[0].flags.includes(MessageFlags.Ephemeral));
+    assert.ok(extractPayloadText(stale.replies[0]).includes('機器人已在語音頻道：**Music Room**'));
+  } finally {
+    cleanup();
+  }
+});
