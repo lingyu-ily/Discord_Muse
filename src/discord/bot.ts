@@ -360,13 +360,38 @@ export class DiscordBot {
     return `⚠️ 本伺服器已設定 DJ 身分組限制（<@&${settings.djRoleId}>），你沒有執行此操作的權限。`;
   }
 
+  private checkSameVoiceChannel(
+    member: GuildMember | null | undefined,
+    guildId: string,
+  ): string | null {
+    const settings = this.db.getGuildSettings(guildId);
+    if (!settings.requireSameVoiceChannel) return null;
+    const botVoiceChannelId = this.players.get(guildId)?.getVoiceChannelId() ?? null;
+    if (!botVoiceChannelId) return null;
+    const userVoiceChannelId = member?.voice?.channel?.id ?? null;
+    if (userVoiceChannelId === botVoiceChannelId) return null;
+    return `⚠️ 本伺服器已開啟「同語音頻道操作限制」，請先加入機器人所在的語音頻道（<#${botVoiceChannelId}>）再進行操作。`;
+  }
+
+  private checkPlaybackControlAccess(member: GuildMember, guildId: string): string | null {
+    return (
+      this.checkControlPermission(member, guildId) ??
+      this.checkSameVoiceChannel(member, guildId)
+    );
+  }
+
   private async ensureUserVoiceAndJoin(member: GuildMember, guildId: string): Promise<VoiceBasedChannel> {
     const voiceChannel = member.voice.channel;
     if (!voiceChannel) {
       throw new Error('請先加入一個語音頻道再操作音樂播放。');
     }
     const player = this.players.getOrCreate(guildId);
-    if (!player.getVoiceChannelId()) {
+    if (player.getVoiceChannelId()) {
+      const sameVcErr = this.checkSameVoiceChannel(member, guildId);
+      if (sameVcErr) {
+        throw new Error(sameVcErr.replace(/^⚠️\s*/, ''));
+      }
+    } else {
       await player.join({
         channelId: voiceChannel.id,
         channelName: voiceChannel.name,
@@ -543,7 +568,15 @@ export class DiscordBot {
         return;
       }
       if (interaction.isButton()) {
-        if (await handleQueueManagerInteraction(interaction, this.players, this.actionLogs)) return;
+        if (
+          await handleQueueManagerInteraction(interaction, this.players, this.actionLogs, (inter) =>
+            inter.guildId && inter.member
+              ? this.checkPlaybackControlAccess(inter.member as GuildMember, inter.guildId)
+              : null,
+          )
+        ) {
+          return;
+        }
         if (
           await handlePlaylistPickerInteraction(
             interaction,
@@ -558,7 +591,15 @@ export class DiscordBot {
         return;
       }
       if (interaction.isStringSelectMenu()) {
-        if (await handleQueueManagerInteraction(interaction, this.players, this.actionLogs)) return;
+        if (
+          await handleQueueManagerInteraction(interaction, this.players, this.actionLogs, (inter) =>
+            inter.guildId && inter.member
+              ? this.checkPlaybackControlAccess(inter.member as GuildMember, inter.guildId)
+              : null,
+          )
+        ) {
+          return;
+        }
         if (
           await handlePlaylistPickerInteraction(
             interaction,
@@ -599,7 +640,7 @@ export class DiscordBot {
     session: PlaylistPickerSession,
     entries: PlaylistEntry[],
     interaction: ButtonInteraction | StringSelectMenuInteraction,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const player = this.players.getOrCreate(session.guildId);
 
     if (session.target === 'default_playlist') {
@@ -648,7 +689,16 @@ export class DiscordBot {
           added.length > 0 ? 'success' : 'warning',
         ),
       );
-      return;
+      return true;
+    }
+
+    const sameVcErr = this.checkSameVoiceChannel(
+      interaction.member as GuildMember | null | undefined,
+      session.guildId,
+    );
+    if (sameVcErr) {
+      await interaction.reply(toEphemeralV2(buildV2NoticePayload(sameVcErr, 'warning')));
+      return false;
     }
 
     if (!player.getVoiceChannelId() && session.voiceChannelId) {
@@ -682,6 +732,7 @@ export class DiscordBot {
 
     // If this picker lived inside the dedicated control channel as a normal message, clean it & source link up after 6s
     this.scheduleControlPickerCleanup(session.id, session.guildId, interaction);
+    return true;
   }
 
   // ==================== Player Panel Buttons & Modal ====================
@@ -698,6 +749,11 @@ export class DiscordBot {
     }
 
     if (action === 'add_modal') {
+      const sameVcErr = this.checkSameVoiceChannel(member, guildId);
+      if (sameVcErr) {
+        await interaction.reply(toEphemeralV2(buildV2NoticePayload(sameVcErr, 'warning')));
+        return;
+      }
       const modal = new ModalBuilder()
         .setCustomId('modal:add_track')
         .setTitle('貼上音樂連結或關鍵字點歌');
@@ -792,7 +848,7 @@ export class DiscordBot {
       return;
     }
 
-    const permErr = this.checkControlPermission(member, guildId);
+    const permErr = this.checkPlaybackControlAccess(member, guildId);
     if (permErr) {
       await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
       return;
@@ -958,6 +1014,15 @@ export class DiscordBot {
       return;
     }
 
+    const sameVcErr = this.checkSameVoiceChannel(
+      interaction.member as GuildMember | null | undefined,
+      sess.guildId,
+    );
+    if (sameVcErr) {
+      await interaction.reply(toEphemeralV2(buildV2NoticePayload(sameVcErr, 'warning')));
+      return;
+    }
+
     const chosen = interaction.values
       .map((v) => sess.entries[Number.parseInt(v, 10)])
       .filter((e): e is PlaylistEntry => Boolean(e));
@@ -1046,7 +1111,7 @@ export class DiscordBot {
       }
 
       case 'leave': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1065,7 +1130,7 @@ export class DiscordBot {
       }
 
       case 'pause': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1080,7 +1145,7 @@ export class DiscordBot {
       }
 
       case 'resume': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1095,7 +1160,7 @@ export class DiscordBot {
       }
 
       case 'skip': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1111,7 +1176,7 @@ export class DiscordBot {
       }
 
       case 'previous': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1126,7 +1191,7 @@ export class DiscordBot {
       }
 
       case 'stop': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1138,7 +1203,7 @@ export class DiscordBot {
       }
 
       case 'seek': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1163,7 +1228,7 @@ export class DiscordBot {
       }
 
       case 'volume': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1175,7 +1240,7 @@ export class DiscordBot {
       }
 
       case 'loop': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1189,7 +1254,7 @@ export class DiscordBot {
       }
 
       case 'shuffle': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1215,7 +1280,7 @@ export class DiscordBot {
       }
 
       case 'remove': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1235,7 +1300,7 @@ export class DiscordBot {
       }
 
       case 'move': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1252,7 +1317,7 @@ export class DiscordBot {
       }
 
       case 'clear': {
-        const permErr = this.checkControlPermission(member, guildId);
+        const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
           await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
           return;
@@ -1542,6 +1607,12 @@ export class DiscordBot {
     if (sub === 'play') {
       if (!player.getVoiceChannelId()) {
         await this.ensureUserVoiceAndJoin(member, guildId);
+      } else {
+        const sameVcErr = this.checkSameVoiceChannel(member, guildId);
+        if (sameVcErr) {
+          await interaction.reply(toEphemeralV2(buildV2NoticePayload(sameVcErr, 'warning')));
+          return;
+        }
       }
       const res = player.startDefaultPlaylist();
       const msgMap: Record<typeof res, string> = {
@@ -1591,6 +1662,7 @@ export class DiscordBot {
       const autoResume = interaction.options.getBoolean('auto_resume');
       const djRole = interaction.options.getRole('dj_role');
       const clearDj = interaction.options.getBoolean('clear_dj_role');
+      const requireSameVc = interaction.options.getBoolean('require_same_voice_channel');
 
       if (norm !== null) patch.normalizeVolume = norm;
       if (lufs !== null) patch.normalizeTargetLufs = lufs;
@@ -1599,6 +1671,7 @@ export class DiscordBot {
       if (autoResume !== null) patch.autoResumeOnRejoin = autoResume;
       if (djRole) patch.djRoleId = djRole.id;
       if (clearDj) patch.djRoleId = null;
+      if (requireSameVc !== null) patch.requireSameVoiceChannel = requireSameVc;
 
       this.db.updateGuildSettings(guildId, patch);
       const normChanged = norm !== null || lufs !== null;

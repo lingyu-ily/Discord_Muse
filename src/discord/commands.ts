@@ -227,6 +227,11 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
           )
           .addBooleanOption((opt) =>
             opt.setName('clear_dj_role').setDescription('清除 DJ 身分組限制'),
+          )
+          .addBooleanOption((opt) =>
+            opt
+              .setName('require_same_voice_channel')
+              .setDescription('是否限制必須與機器人在同一個語音頻道才能點歌與控制播放'),
           ),
       )
       .addSubcommand((sub) =>

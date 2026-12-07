@@ -200,12 +200,21 @@ test('SQLite migration adds control_panel_remove_reactions with default true on 
       const migrated = db.getGuildSettings('g-legacy');
       assert.equal(migrated.controlChannelId, 'ch-1');
       assert.equal(migrated.controlPanelRemoveReactions, true);
+      assert.equal(migrated.requireSameVoiceChannel, false);
 
-      const disabled = db.updateGuildSettings('g-legacy', { controlPanelRemoveReactions: false });
+      const disabled = db.updateGuildSettings('g-legacy', {
+        controlPanelRemoveReactions: false,
+        requireSameVoiceChannel: true,
+      });
       assert.equal(disabled.controlPanelRemoveReactions, false);
+      assert.equal(disabled.requireSameVoiceChannel, true);
 
-      const reenabled = db.updateGuildSettings('g-legacy', { controlPanelRemoveReactions: true });
+      const reenabled = db.updateGuildSettings('g-legacy', {
+        controlPanelRemoveReactions: true,
+        requireSameVoiceChannel: false,
+      });
       assert.equal(reenabled.controlPanelRemoveReactions, true);
+      assert.equal(reenabled.requireSameVoiceChannel, false);
     } finally {
       db.close();
     }
@@ -621,6 +630,350 @@ test('Player panel join button handles missing voice, joinable check, successful
     assert.equal(stale.replies.length, 1);
     assert.ok(stale.replies[0].flags.includes(MessageFlags.Ephemeral));
     assert.ok(extractPayloadText(stale.replies[0]).includes('機器人已在語音頻道：**Music Room**'));
+  } finally {
+    cleanup();
+  }
+});
+
+test('Per-guild requireSameVoiceChannel enforces same voice channel across buttons, commands, queue manager, direct requests, and pickers', async () => {
+  const harness = createTestHarness();
+  const { db, ytdlp, players, bot, cleanup } = harness;
+
+  try {
+    const guildId = 'g-same-vc';
+    const controlChannelId = 'ch-ctrl';
+    db.updateGuildSettings(guildId, {
+      controlChannelId,
+      controlChannelDirectRequest: true,
+    });
+
+    const player = players.getOrCreate(guildId);
+    let connectedChannelId: string | null = 'vc-1';
+    let skipCalls = 0;
+    let pauseCalls = 0;
+    let clearCalls = 0;
+    let removeCalls = 0;
+    let enqueueCalls = 0;
+    let startDefaultCalls = 0;
+
+    (player as any).getVoiceChannelId = () => connectedChannelId;
+    (player as any).skip = async () => {
+      skipCalls++;
+      return makeFakeTrack('Skipped Track');
+    };
+    (player as any).pause = () => {
+      pauseCalls++;
+      return true;
+    };
+    (player as any).clearQueue = () => {
+      clearCalls++;
+      return 2;
+    };
+    (player as any).removeTracksByIds = () => {
+      removeCalls++;
+      return [makeFakeTrack('Removed Track')];
+    };
+    (player as any).enqueue = (tracks: Track[]) => {
+      enqueueCalls += tracks.length;
+      return { added: tracks, rejectedCount: 0 };
+    };
+    (player as any).startDefaultPlaylist = () => {
+      startDefaultCalls++;
+      return 'started';
+    };
+    ytdlp.resolveSingleTrack = async () => makeFakeTrack('Requested Song');
+    ytdlp.inspectPlaylist = async () => makeFakePlaylist();
+
+    const extractPayloadText = (payload: any): string => {
+      const json = payload.components[0].toJSON();
+      return (json.components ?? [])
+        .map((c: any) => c.content ?? '')
+        .join('\n');
+    };
+
+    const makeMember = (voiceChannelId: string | null) => ({
+      displayName: 'Alice',
+      guild: { id: guildId, voiceAdapterCreator: {} },
+      voice: {
+        channel: voiceChannelId
+          ? {
+              id: voiceChannelId,
+              name: voiceChannelId === 'vc-1' ? 'Music Room' : 'Other Room',
+              members: new Map([['user-1', { user: { bot: false } }]]),
+            }
+          : null,
+      },
+      permissions: { has: () => true },
+      roles: { cache: new Map() },
+    });
+
+    const makeButton = (customId: string, voiceChannelId: string | null) => {
+      const replies: any[] = [];
+      const updates: any[] = [];
+      let modalShown = false;
+      const interaction: any = {
+        deferred: false,
+        replied: false,
+        customId,
+        guildId,
+        channelId: controlChannelId,
+        user: { id: 'user-1', username: 'alice', displayName: 'Alice' },
+        member: makeMember(voiceChannelId),
+        isChatInputCommand: () => false,
+        isButton: () => true,
+        isStringSelectMenu: () => false,
+        isModalSubmit: () => false,
+        isRepliable: () => true,
+        showModal: async () => {
+          modalShown = true;
+        },
+        reply: async (payload: any) => {
+          interaction.replied = true;
+          replies.push(payload);
+          return payload;
+        },
+        update: async (payload: any) => {
+          updates.push(payload);
+          return payload;
+        },
+      };
+      return { interaction, replies, updates, isModalShown: () => modalShown };
+    };
+
+    const makeSelect = (customId: string, values: string[], voiceChannelId: string | null) => {
+      const replies: any[] = [];
+      const updates: any[] = [];
+      const interaction: any = {
+        deferred: false,
+        replied: false,
+        customId,
+        values,
+        guildId,
+        channelId: controlChannelId,
+        user: { id: 'user-1', username: 'alice', displayName: 'Alice' },
+        member: makeMember(voiceChannelId),
+        isChatInputCommand: () => false,
+        isButton: () => false,
+        isStringSelectMenu: () => true,
+        isModalSubmit: () => false,
+        isRepliable: () => true,
+        reply: async (payload: any) => {
+          interaction.replied = true;
+          replies.push(payload);
+          return payload;
+        },
+        update: async (payload: any) => {
+          updates.push(payload);
+          return payload;
+        },
+      };
+      return { interaction, replies, updates };
+    };
+
+    const makeSlash = (
+      commandName: string,
+      voiceChannelId: string | null,
+      opts: {
+        subcommand?: string;
+        strings?: Record<string, string | null>;
+        booleans?: Record<string, boolean | null>;
+        integers?: Record<string, number | null>;
+        numbers?: Record<string, number | null>;
+      } = {},
+    ) => {
+      const replies: any[] = [];
+      const edits: any[] = [];
+      const interaction: any = {
+        deferred: false,
+        replied: false,
+        commandName,
+        guildId,
+        channelId: controlChannelId,
+        user: { id: 'user-1', username: 'alice' },
+        member: makeMember(voiceChannelId),
+        options: {
+          getSubcommand: () => opts.subcommand ?? '',
+          getString: (k: string) => opts.strings?.[k] ?? null,
+          getBoolean: (k: string) => opts.booleans?.[k] ?? null,
+          getInteger: (k: string) => opts.integers?.[k] ?? null,
+          getNumber: (k: string) => opts.numbers?.[k] ?? null,
+          getRole: () => null,
+        },
+        isChatInputCommand: () => true,
+        isButton: () => false,
+        isStringSelectMenu: () => false,
+        isModalSubmit: () => false,
+        isRepliable: () => true,
+        deferReply: async () => {
+          interaction.deferred = true;
+        },
+        reply: async (payload: any) => {
+          interaction.replied = true;
+          replies.push(payload);
+          return payload;
+        },
+        editReply: async (payload: any) => {
+          edits.push(payload);
+          return payload;
+        },
+      };
+      return { interaction, replies, edits };
+    };
+
+    // 1. Setting disabled by default: remote user can skip, clear queue, and request tracks
+    assert.equal(db.getGuildSettings(guildId).requireSameVoiceChannel, false);
+    const skipOff = makeButton('player:skip', null);
+    await (bot as any).handleInteraction(skipOff.interaction);
+    assert.equal(skipCalls, 1);
+
+    const clearOff = makeButton('qmgr:clear:0', 'vc-2');
+    await (bot as any).handleInteraction(clearOff.interaction);
+    assert.equal(clearCalls, 1);
+
+    // 2. Enable via /settings playback require_same_voice_channel:true
+    const enableCmd = makeSlash('settings', null, {
+      subcommand: 'playback',
+      booleans: { require_same_voice_channel: true },
+    });
+    await (bot as any).handleInteraction(enableCmd.interaction);
+    assert.equal(db.getGuildSettings(guildId).requireSameVoiceChannel, true);
+
+    // 3. Enabled & bot in vc-1: users outside vc-1 are blocked across all mutating paths
+    const skipNoVc = makeButton('player:skip', null);
+    await (bot as any).handleInteraction(skipNoVc.interaction);
+    assert.equal(skipCalls, 1);
+    assert.ok(extractPayloadText(skipNoVc.replies[0]).includes('<#vc-1>'));
+
+    const modalOtherVc = makeButton('player:add_modal', 'vc-2');
+    await (bot as any).handleInteraction(modalOtherVc.interaction);
+    assert.equal(modalOtherVc.isModalShown(), false);
+    assert.ok(extractPayloadText(modalOtherVc.replies[0]).includes('<#vc-1>'));
+
+    const pauseOtherVc = makeSlash('pause', 'vc-2');
+    await (bot as any).handleInteraction(pauseOtherVc.interaction);
+    assert.equal(pauseCalls, 0);
+    assert.ok(extractPayloadText(pauseOtherVc.replies[0]).includes('<#vc-1>'));
+
+    const playOtherVc = makeSlash('play', 'vc-2', {
+      strings: { query: 'https://www.youtube.com/watch?v=abc123' },
+    });
+    await (bot as any).handleInteraction(playOtherVc.interaction);
+    assert.equal(enqueueCalls, 0);
+    assert.ok(extractPayloadText(playOtherVc.edits[0]).includes('<#vc-1>'));
+
+    const defaultPlayOtherVc = makeSlash('default-playlist', 'vc-2', { subcommand: 'play' });
+    await (bot as any).handleInteraction(defaultPlayOtherVc.interaction);
+    assert.equal(startDefaultCalls, 0);
+    assert.ok(extractPayloadText(defaultPlayOtherVc.replies[0]).includes('<#vc-1>'));
+
+    const qmgrRemoveOtherVc = makeSelect('qmgr:remove:0', ['track-1'], 'vc-2');
+    await (bot as any).handleInteraction(qmgrRemoveOtherVc.interaction);
+    assert.equal(removeCalls, 0);
+    assert.equal(qmgrRemoveOtherVc.updates.length, 0);
+    assert.ok(extractPayloadText(qmgrRemoveOtherVc.replies[0]).includes('<#vc-1>'));
+
+    const qmgrClearOtherVc = makeButton('qmgr:clear:0', 'vc-2');
+    await (bot as any).handleInteraction(qmgrClearOtherVc.interaction);
+    assert.equal(clearCalls, 1);
+    assert.ok(extractPayloadText(qmgrClearOtherVc.replies[0]).includes('<#vc-1>'));
+
+    const directOtherVc = makeFakeControlMessage({
+      guildId,
+      channelId: controlChannelId,
+      content: 'https://www.youtube.com/watch?v=abc123',
+      inVoice: true,
+    });
+    directOtherVc.message.member.voice.channel.id = 'vc-2';
+    await bot.handleControlChannelMessage(directOtherVc.message);
+    assert.equal(enqueueCalls, 0);
+    assert.ok(extractPayloadText(directOtherVc.sentMessages[0].payload).includes('<#vc-1>'));
+
+    // 4. Read-only views remain allowed even outside vc-1
+    const openQmgr = makeButton('player:manage_queue', 'vc-2');
+    await (bot as any).handleInteraction(openQmgr.interaction);
+    assert.equal(openQmgr.replies.length, 1);
+    assert.ok(extractPayloadText(openQmgr.replies[0]).includes('佇列管理'));
+
+    const refreshQmgr = makeButton('qmgr:refresh:0', 'vc-2');
+    await (bot as any).handleInteraction(refreshQmgr.interaction);
+    assert.equal(refreshQmgr.updates.length, 1);
+
+    const nowPlaying = makeSlash('nowplaying', null);
+    await (bot as any).handleInteraction(nowPlaying.interaction);
+    assert.equal(nowPlaying.replies.length, 1);
+
+    // 5. Same voice channel (vc-1) is allowed on all mutating paths
+    const skipSameVc = makeButton('player:skip', 'vc-1');
+    await (bot as any).handleInteraction(skipSameVc.interaction);
+    assert.equal(skipCalls, 2);
+
+    const modalSameVc = makeButton('player:add_modal', 'vc-1');
+    await (bot as any).handleInteraction(modalSameVc.interaction);
+    assert.equal(modalSameVc.isModalShown(), true);
+
+    const pauseSameVc = makeSlash('pause', 'vc-1');
+    await (bot as any).handleInteraction(pauseSameVc.interaction);
+    assert.equal(pauseCalls, 1);
+
+    const defaultPlaySameVc = makeSlash('default-playlist', 'vc-1', { subcommand: 'play' });
+    await (bot as any).handleInteraction(defaultPlaySameVc.interaction);
+    assert.equal(startDefaultCalls, 1);
+
+    const qmgrClearSameVc = makeButton('qmgr:clear:0', 'vc-1');
+    await (bot as any).handleInteraction(qmgrClearSameVc.interaction);
+    assert.equal(clearCalls, 2);
+
+    const directSameVc = makeFakeControlMessage({
+      guildId,
+      channelId: controlChannelId,
+      content: 'https://www.youtube.com/watch?v=abc123',
+      inVoice: true,
+    });
+    await bot.handleControlChannelMessage(directSameVc.message);
+    assert.equal(enqueueCalls, 1);
+
+    // 6. Picker race condition: open in vc-1, leave before confirm -> blocked & session preserved -> rejoin vc-1 -> succeeds
+    const pickerMsg = makeFakeControlMessage({
+      guildId,
+      channelId: controlChannelId,
+      content: 'https://www.youtube.com/watch?v=abc123&list=PL123',
+      inVoice: true,
+    });
+    await bot.handleControlChannelMessage(pickerMsg.message);
+    const json = pickerMsg.sentMessages[0].payload.components[0].toJSON();
+    let confirmId = '';
+    for (const child of json.components ?? []) {
+      for (const sub of child.components ?? []) {
+        if (typeof sub.custom_id === 'string' && sub.custom_id.startsWith('plpick:current:')) {
+          confirmId = sub.custom_id;
+        }
+      }
+    }
+    assert.ok(confirmId, 'Expected playlist picker confirm button');
+
+    const confirmLeft = makeButton(confirmId, 'vc-2');
+    confirmLeft.interaction.message = pickerMsg.sentMessages[0];
+    await (bot as any).handleInteraction(confirmLeft.interaction);
+    assert.equal(enqueueCalls, 1, 'Should block picker confirm after leaving vc-1');
+    assert.ok(extractPayloadText(confirmLeft.replies[0]).includes('<#vc-1>'));
+
+    const confirmRejoined = makeButton(confirmId, 'vc-1');
+    confirmRejoined.interaction.message = pickerMsg.sentMessages[0];
+    await (bot as any).handleInteraction(confirmRejoined.interaction);
+    assert.equal(enqueueCalls, 2, 'Session should remain valid and succeed after rejoining vc-1');
+    assert.equal(confirmRejoined.updates.length, 1);
+
+    // 7. Bot disconnected: playback prep buttons are not false-blocked, while /play still requires voice
+    connectedChannelId = null;
+    const volNoVc = makeButton('player:vol_up', null);
+    await (bot as any).handleInteraction(volNoVc.interaction);
+    assert.ok(extractPayloadText(volNoVc.replies[0]).includes('音量已調整'));
+
+    const playDisconnectedNoVc = makeSlash('play', null, {
+      strings: { query: 'https://www.youtube.com/watch?v=abc123' },
+    });
+    await (bot as any).handleInteraction(playDisconnectedNoVc.interaction);
+    assert.ok(extractPayloadText(playDisconnectedNoVc.edits[0]).includes('請先加入一個語音頻道'));
   } finally {
     cleanup();
   }

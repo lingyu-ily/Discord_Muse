@@ -92,6 +92,7 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
         actionReplyMode: 'channel_autodelete',
         voiceStatusEnabled: true,
         controlPanelRemoveReactions: false,
+        requireSameVoiceChannel: true,
         defaultPlaylistEnabled: true,
         defaultPlaylistMode: 'sequential',
         defaultPlaylistInterruptOnRequest: false,
@@ -104,6 +105,7 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
     assert.equal(guildSettings.emptyChannelTimeoutSec, 90);
     assert.equal(guildSettings.actionReplyMode, 'channel_autodelete');
     assert.equal(guildSettings.controlPanelRemoveReactions, false);
+    assert.equal(guildSettings.requireSameVoiceChannel, true);
     assert.equal(guildSettings.defaultPlaylistEnabled, true);
     assert.equal(guildSettings.defaultPlaylistMode, 'sequential');
     assert.equal(guildSettings.defaultPlaylistInterruptOnRequest, false);

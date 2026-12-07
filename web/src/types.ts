@@ -121,6 +121,7 @@ export interface GuildSettings {
   normalizeTargetLufs: number;
   maxQueueSize: number;
   djRoleId: string | null;
+  requireSameVoiceChannel: boolean;
   defaultPlaylistEnabled: boolean;
   defaultPlaylistMode: DefaultPlaylistMode;
   defaultPlaylistInterruptOnRequest: boolean;

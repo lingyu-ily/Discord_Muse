@@ -293,6 +293,23 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
       'Settings view should include controlPanelRemoveReactions status',
     );
     assert.ok(
+      settingsCheck.allText.includes('限制同語音頻道操作：**關閉**'),
+      'Settings view should include requireSameVoiceChannel status',
+    );
+    const enabledSettingsCheck = assertValidV2Payload(
+      toEphemeralV2(
+        buildSettingsViewPayload(
+          { ...settings, requireSameVoiceChannel: true },
+          globalSettings,
+        ),
+      ),
+      { expectEphemeral: true },
+    );
+    assert.ok(
+      enabledSettingsCheck.allText.includes('限制同語音頻道操作：**開啟**'),
+      'Settings view should reflect enabled requireSameVoiceChannel status',
+    );
+    assert.ok(
       settingsCheck.allText.includes('預設播放清單設定'),
       'Settings view should include default playlist settings section',
     );

@@ -222,7 +222,7 @@ export async function handlePlaylistPickerInteraction(
     session: PlaylistPickerSession,
     entries: PlaylistEntry[],
     interaction: ButtonInteraction | StringSelectMenuInteraction,
-  ) => Promise<void>,
+  ) => Promise<boolean | void>,
   onCancel?: (
     session: PlaylistPickerSession,
     interaction: ButtonInteraction | StringSelectMenuInteraction,
@@ -287,7 +287,9 @@ export async function handlePlaylistPickerInteraction(
     return true;
   }
 
-  store.delete(session.id);
-  await onConfirmEntries(session, chosen, interaction);
+  const confirmed = await onConfirmEntries(session, chosen, interaction);
+  if (confirmed !== false) {
+    store.delete(session.id);
+  }
   return true;
 }

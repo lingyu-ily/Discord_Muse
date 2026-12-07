@@ -167,6 +167,10 @@ export class AppDatabase {
       normalizeTargetLufs: Number(row.normalize_target_lufs ?? -14),
       maxQueueSize: Number(row.max_queue_size ?? 500),
       djRoleId: row.dj_role_id ? String(row.dj_role_id) : null,
+      requireSameVoiceChannel:
+        row.require_same_voice_channel === undefined
+          ? false
+          : Boolean(row.require_same_voice_channel),
       defaultPlaylistEnabled:
         row.default_playlist_enabled === undefined
           ? true
@@ -206,6 +210,7 @@ export class AppDatabase {
           normalize_target_lufs = ?,
           max_queue_size = ?,
           dj_role_id = ?,
+          require_same_voice_channel = ?,
           default_playlist_enabled = ?,
           default_playlist_mode = ?,
           default_playlist_interrupt = ?
@@ -230,6 +235,7 @@ export class AppDatabase {
         Math.max(-24, Math.min(-5, Number(next.normalizeTargetLufs))),
         Math.max(10, Math.min(2000, Math.round(next.maxQueueSize))),
         next.djRoleId,
+        next.requireSameVoiceChannel ? 1 : 0,
         next.defaultPlaylistEnabled ? 1 : 0,
         safeDefaultMode,
         next.defaultPlaylistInterruptOnRequest ? 1 : 0,

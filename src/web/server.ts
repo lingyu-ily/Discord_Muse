@@ -60,6 +60,7 @@ const guildSettingsPatchSchema = z.object({
   normalizeTargetLufs: z.number().min(-24).max(-5).optional(),
   maxQueueSize: z.number().int().min(10).max(2000).optional(),
   djRoleId: z.string().nullable().optional(),
+  requireSameVoiceChannel: z.boolean().optional(),
   defaultPlaylistEnabled: z.boolean().optional(),
   defaultPlaylistMode: z.enum(['shuffle', 'sequential']).optional(),
   defaultPlaylistInterruptOnRequest: z.boolean().optional(),

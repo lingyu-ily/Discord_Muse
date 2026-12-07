@@ -63,6 +63,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           normalizeTargetLufs: settings.normalizeTargetLufs,
           maxQueueSize: settings.maxQueueSize,
           djRoleId: settings.djRoleId,
+          requireSameVoiceChannel: settings.requireSameVoiceChannel,
           defaultPlaylistEnabled: settings.defaultPlaylistEnabled,
           defaultPlaylistMode: settings.defaultPlaylistMode,
           defaultPlaylistInterruptOnRequest: settings.defaultPlaylistInterruptOnRequest,
@@ -365,6 +366,21 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
                 </select>
               </div>
             </div>
+
+            <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3 cursor-pointer">
+              <div className="pr-3">
+                <div className="text-sm font-medium text-white">限制同語音頻道才能操作播放</div>
+                <div className="text-xs text-slate-400">
+                  開啟後，當機器人已在語音頻道中時，Discord 成員必須在相同語音頻道才能點歌、控制播放或修改佇列
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.requireSameVoiceChannel}
+                onChange={(e) => update('requireSameVoiceChannel', e.target.checked)}
+                className="h-5 w-5 accent-indigo-500 cursor-pointer"
+              />
+            </label>
           </div>
         </div>
       </section>

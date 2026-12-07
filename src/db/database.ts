@@ -40,6 +40,7 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       normalize_target_lufs REAL NOT NULL DEFAULT -14,
       max_queue_size INTEGER NOT NULL DEFAULT 500,
       dj_role_id TEXT,
+      require_same_voice_channel INTEGER NOT NULL DEFAULT 0,
       default_playlist_enabled INTEGER NOT NULL DEFAULT 1,
       default_playlist_mode TEXT NOT NULL DEFAULT 'shuffle',
       default_playlist_interrupt INTEGER NOT NULL DEFAULT 1
@@ -124,6 +125,11 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
   if (!guildCols.some((c) => c.name === 'default_playlist_interrupt')) {
     db.exec(
       'ALTER TABLE guild_settings ADD COLUMN default_playlist_interrupt INTEGER NOT NULL DEFAULT 1',
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'require_same_voice_channel')) {
+    db.exec(
+      'ALTER TABLE guild_settings ADD COLUMN require_same_voice_channel INTEGER NOT NULL DEFAULT 0',
     );
   }
 

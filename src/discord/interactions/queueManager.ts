@@ -14,6 +14,7 @@ import type { ActionLogService } from '../../services/actionLogService.js';
 import { formatDuration, truncate } from '../../utils/format.js';
 import {
   V2_COLORS,
+  buildV2NoticePayload,
   createDivider,
   createTextDisplay,
   formatMarkdownLink,
@@ -131,6 +132,9 @@ export async function handleQueueManagerInteraction(
   interaction: ButtonInteraction | StringSelectMenuInteraction,
   players: PlayerManager,
   actionLogs: ActionLogService,
+  checkActionAllowed?: (
+    interaction: ButtonInteraction | StringSelectMenuInteraction,
+  ) => string | null,
 ): Promise<boolean> {
   if (!interaction.guildId) return false;
   if (!interaction.customId.startsWith('qmgr:')) return false;
@@ -140,6 +144,11 @@ export async function handleQueueManagerInteraction(
   const player = players.getOrCreate(interaction.guildId);
 
   if (interaction.isStringSelectMenu() && action === 'remove') {
+    const denyReason = checkActionAllowed?.(interaction) ?? null;
+    if (denyReason) {
+      await interaction.reply(toEphemeralV2(buildV2NoticePayload(denyReason, 'warning')));
+      return true;
+    }
     const removed = player.removeTracksByIds(interaction.values);
     const summary =
       removed.length > 0
@@ -178,6 +187,11 @@ export async function handleQueueManagerInteraction(
     }
 
     if (action === 'shuffle') {
+      const denyReason = checkActionAllowed?.(interaction) ?? null;
+      if (denyReason) {
+        await interaction.reply(toEphemeralV2(buildV2NoticePayload(denyReason, 'warning')));
+        return true;
+      }
       const count = player.shuffleQueue();
       await actionLogs.log({
         guildId: interaction.guildId,
@@ -198,6 +212,11 @@ export async function handleQueueManagerInteraction(
     }
 
     if (action === 'clear') {
+      const denyReason = checkActionAllowed?.(interaction) ?? null;
+      if (denyReason) {
+        await interaction.reply(toEphemeralV2(buildV2NoticePayload(denyReason, 'warning')));
+        return true;
+      }
       const count = player.clearQueue();
       await actionLogs.log({
         guildId: interaction.guildId,
