@@ -34,6 +34,7 @@ import {
 import type { YtDlpService } from './ytdlp.js';
 
 const MANUAL_FADE_CAP_SEC = 1.5;
+const AUDIO_PLAYER_MAX_MISSED_FRAMES = 750; // 15s tolerance for FFmpeg startup, single-pass loudnorm, and HTTP reconnects
 
 export type StartDefaultPlaylistResult =
   | 'started'
@@ -122,6 +123,7 @@ export class GuildPlayer extends EventEmitter {
     this.audioPlayer = createAudioPlayer({
       behaviors: {
         noSubscriber: NoSubscriberBehavior.Pause,
+        maxMissedFrames: AUDIO_PLAYER_MAX_MISSED_FRAMES,
       },
     });
 
@@ -174,12 +176,14 @@ export class GuildPlayer extends EventEmitter {
     );
 
     this.audioPlayer.on(AudioPlayerStatus.Playing, () => {
-      this.consecutiveDefaultErrors = 0;
+      if (this.activeDeckId !== null) {
+        this.consecutiveDefaultErrors = 0;
+      }
       if (this.emptyController.isPausedByEmptyChannel()) {
         this.mixer?.pauseImmediate();
         this.audioPlayer.pause(true);
         this.status = 'paused';
-      } else if (this.status !== 'paused') {
+      } else if (this.status !== 'paused' && this.activeDeckId !== null) {
         this.status = 'playing';
       }
       this.emitState();
@@ -198,19 +202,26 @@ export class GuildPlayer extends EventEmitter {
         return;
       }
       const hadTrack = Boolean(this.currentTrack);
+      const hadActiveDeck = this.activeDeckId !== null;
       this.destroyMixerSession();
-      if (hadTrack) {
+      // Only treat Idle as track completion when a deck was actively playing currentTrack.
+      // While resolving/buffering a track (activeDeckId === null), attachResolvedTrackToMixer()
+      // will recreate the mixer session cleanly once input resolution finishes.
+      if (hadTrack && hadActiveDeck) {
         void this.handleTrackFinished();
       }
     });
 
     this.audioPlayer.on('error', (err) => {
       console.error(`[GuildPlayer ${this.guildId}] AudioPlayer 錯誤:`, err.message);
-      if (this.currentTrack?.isDefaultPlaylist) {
+      const hadActiveDeck = this.activeDeckId !== null;
+      if (hadActiveDeck && this.currentTrack?.isDefaultPlaylist) {
         this.consecutiveDefaultErrors++;
       }
       this.destroyMixerSession();
-      void this.handleTrackFinished();
+      if (hadActiveDeck) {
+        void this.handleTrackFinished();
+      }
     });
   }
 
@@ -867,6 +878,7 @@ export class GuildPlayer extends EventEmitter {
       fadeInCurve: options.fadeInCurve ?? 'cosine',
       cleanup,
     });
+    this.consecutiveDefaultErrors = 0;
 
     if (this.emptyController.getHumanCount() === 0) {
       this.audioPlayer.pause(true);
@@ -891,10 +903,13 @@ export class GuildPlayer extends EventEmitter {
     const gen = options.expectedGen ?? ++this.playGeneration;
     this.seekOffsetSec = Math.max(0, Math.floor(seekSec));
 
-    if (!this.mixer?.hasActiveAudio()) {
-      this.status = 'buffering';
-    } else {
+    if (this.mixer && !this.mixer.destroyed) {
       this.mixer.setHoldOpenWhileBuffering(true);
+      if (!this.mixer.hasActiveAudio()) {
+        this.status = 'buffering';
+      }
+    } else {
+      this.status = 'buffering';
     }
     this.emitState();
 
@@ -975,6 +990,16 @@ export class GuildPlayer extends EventEmitter {
         this.activeDeckId !== fromDeckId ||
         this.status !== 'playing' ||
         !this.mixer
+      ) {
+        return;
+      }
+
+      // Abort pre-resolved crossfade if the upcoming track changed while resolving
+      const latestCandidate = this.peekNextTrackCandidate(finished);
+      if (
+        !latestCandidate ||
+        latestCandidate.source !== candidate.source ||
+        latestCandidate.track.trackKey !== candidate.track.trackKey
       ) {
         return;
       }
@@ -1125,9 +1150,19 @@ export class GuildPlayer extends EventEmitter {
       return;
     }
 
+    this.activeDeckId = null;
     const fadeDone = new Promise<void>((resolve) => {
-      const started = this.mixer?.fadeOutPrimaryInPlace(manualFadeSec, resolve);
-      if (!started) resolve();
+      const started = this.mixer?.fadeOutPrimaryInPlace(manualFadeSec, () => {
+        if (gen === this.playGeneration && this.activeDeckId === null) {
+          this.status = 'buffering';
+          this.emitState();
+        }
+        resolve();
+      });
+      if (!started) {
+        this.mixer?.setHoldOpenWhileBuffering(true);
+        resolve();
+      }
     });
 
     this.currentTrack = nextTrack;

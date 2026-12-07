@@ -110,6 +110,7 @@ class MixerDeck {
   public ramp: GainRamp | null = null;
   public approachingEndFired = false;
   public disposed = false;
+  public onInPlaceFadeEnd: (() => void) | null = null;
 
   private readonly onData: (chunk: Buffer) => void;
   private readonly onEnd: () => void;
@@ -211,6 +212,7 @@ class MixerDeck {
     this.disposed = true;
     this.ended = true;
     this.ramp = null;
+    this.onInPlaceFadeEnd = null;
     this.chunks.length = 0;
     this.headOffset = 0;
     this.bufferedBytes = 0;
@@ -382,13 +384,16 @@ export class PcmMixerStream extends Readable {
     }
 
     deck.approachingEndFired = true;
+    deck.onInPlaceFadeEnd = onComplete;
     deck.ramp = createRamp(deck.gain, 0, sec, 'cosine', () => {
+      const cb = deck.onInPlaceFadeEnd;
+      deck.onInPlaceFadeEnd = null;
       if (this.primaryDeck === deck) {
         deck.dispose();
         this.primaryDeck = null;
         this.holdOpenWhileBuffering = true;
       }
-      onComplete();
+      cb?.();
     });
     this.pump();
     return true;
@@ -532,10 +537,18 @@ export class PcmMixerStream extends Readable {
 
         // Check if primary deck reached EOF
         if (this.primaryDeck && this.primaryDeck.isExhausted()) {
-          const endedId = this.primaryDeck.id;
-          this.primaryDeck.dispose();
+          const endedDeck = this.primaryDeck;
+          const endedId = endedDeck.id;
+          const inPlaceCb = endedDeck.onInPlaceFadeEnd;
+          endedDeck.onInPlaceFadeEnd = null;
+          endedDeck.dispose();
           this.primaryDeck = null;
-          this.callbacks.onPrimaryEnded?.(endedId);
+          if (inPlaceCb) {
+            this.holdOpenWhileBuffering = true;
+            inPlaceCb();
+          } else {
+            this.callbacks.onPrimaryEnded?.(endedId);
+          }
           // Re-evaluate loop because onPrimaryEnded may have installed a new deck or holdOpen
           continue;
         }

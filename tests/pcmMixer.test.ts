@@ -299,6 +299,47 @@ test('Sequential fadeOutPrimaryInPlace fades Deck A to 0, invokes completion onc
   mixer.destroy();
 });
 
+test('Sequential fadeOutPrimaryInPlace resolves completion and holds open with silence when primary deck hits EOF early', async () => {
+  let primaryEndedCount = 0;
+  let fadeDoneCount = 0;
+
+  const mixer = new PcmMixerStream(1, {
+    onPrimaryEnded: () => {
+      primaryEndedCount++;
+    },
+  });
+
+  // Only 2 frames (40ms) of PCM audio
+  mixer.setPrimaryDeck({
+    stream: createConstantPcmStream(14000, 2),
+    durationSec: 1,
+    seekOffsetSec: 0,
+  });
+
+  // Consume 1 frame
+  const f1 = await readOneFrame(mixer);
+  assert.equal(f1.readInt16LE(0), 14000);
+
+  // Start a 0.2s (10-frame) sequential fade-out when only 1 frame remains before EOF
+  const started = mixer.fadeOutPrimaryInPlace(0.2, () => {
+    fadeDoneCount++;
+  });
+  assert.equal(started, true);
+
+  // Read the last real frame, then verify subsequent reads yield silence instead of starving or firing onPrimaryEnded
+  const f2 = await readOneFrame(mixer);
+  assert.ok(frameAvgAbsSample(f2) > 0);
+
+  const silence1 = await readOneFrame(mixer);
+  const silence2 = await readOneFrame(mixer);
+  assert.equal(fadeDoneCount, 1, 'onComplete must fire once when deck exhausts mid-fade');
+  assert.equal(primaryEndedCount, 0, 'onPrimaryEnded must NOT fire for an in-place fading deck');
+  assert.equal(frameAvgAbsSample(silence1), 0, 'Hold-open silence frame must be emitted after early EOF');
+  assert.equal(frameAvgAbsSample(silence2), 0, 'Hold-open silence must continue until next deck attaches');
+
+  mixer.destroy();
+});
+
 test('PcmMixerStream pipes cleanly into low-latency prism.opus.Encoder across crossfade and pause', async () => {
   const mixer = new PcmMixerStream(1);
   const encoder = new prism.opus.Encoder({
