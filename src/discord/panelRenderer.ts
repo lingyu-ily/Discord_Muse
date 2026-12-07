@@ -78,7 +78,7 @@ export function renderPlayerPanel(
       .setTitle('Discord Muse 音樂控制台')
       .setDescription(
         options.isControlChannel && settings.controlChannelDirectRequest
-          ? '目前沒有正在播放的歌曲。\n👇 **直接在此頻道下方輸入欄貼上音樂連結（支援 `&list=` 合輯）或輸入歌名即可點歌！**'
+          ? '目前沒有正在播放的歌曲。\n👇 **直接在此頻道輸入音樂連結或輸入歌名即可點歌！**'
           : '目前沒有正在播放的歌曲。點擊下方「🔗 貼上連結點歌」或使用 `/play` 開始播放。',
       );
 
