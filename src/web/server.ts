@@ -1,0 +1,607 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import cookieParser from 'cookie-parser';
+import express, { type Express } from 'express';
+import { Server as SocketIOServer } from 'socket.io';
+import { z } from 'zod';
+import type { CacheManager } from '../audio/cacheManager.js';
+import type { PlayerManager } from '../audio/playerManager.js';
+import { analyzeInputUrl, buildTrackKey } from '../audio/playlistUrl.js';
+import type { YtDlpService } from '../audio/ytdlp.js';
+import type { AppConfig } from '../config.js';
+import type { AppDatabase } from '../db/repositories.js';
+import type { DiscordBot } from '../discord/bot.js';
+import type { ControlPanelManager } from '../discord/panelManager.js';
+import type { PresenceManager } from '../discord/presenceManager.js';
+import type { ActionLogService } from '../services/actionLogService.js';
+import type { ActionLogEntry, ActionSource, GuildPlayerSnapshot, LoopMode, Track } from '../types/music.js';
+import { formatBytes, formatDuration, truncate } from '../utils/format.js';
+import {
+  SESSION_COOKIE_NAME,
+  createRequireAuthMiddleware,
+  isRequestAuthorized,
+  safeEqual,
+  signSessionToken,
+  type AuthConfig,
+} from './auth.js';
+
+export interface WebServerDeps {
+  config: AppConfig;
+  db: AppDatabase;
+  players: PlayerManager;
+  cache: CacheManager;
+  ytdlp: YtDlpService;
+  actionLogs: ActionLogService;
+  panelManager: ControlPanelManager;
+  presenceManager: PresenceManager;
+  bot: Pick<DiscordBot, 'isReady' | 'listGuildSummaries' | 'joinVoiceChannelById'> & {
+    client?: { user?: { tag: string; displayAvatarURL?: () => string } | null };
+  };
+  staticDir?: string;
+}
+
+const guildSettingsPatchSchema = z.object({
+  controlChannelId: z.string().nullable().optional(),
+  controlChannelDirectRequest: z.boolean().optional(),
+  actionReplyMode: z.enum(['ephemeral', 'channel', 'channel_autodelete', 'silent']).optional(),
+  actionReplyDeleteSec: z.number().int().min(2).max(300).optional(),
+  logChannelId: z.string().nullable().optional(),
+  logEnabled: z.boolean().optional(),
+  logSources: z.array(z.enum(['discord', 'web', 'system'])).optional(),
+  emptyChannelTimeoutSec: z.number().int().min(0).max(86400).optional(),
+  autoResumeOnRejoin: z.boolean().optional(),
+  voiceStatusEnabled: z.boolean().optional(),
+  voiceStatusTemplate: z.string().max(200).optional(),
+  defaultVolume: z.number().int().min(0).max(150).optional(),
+  normalizeVolume: z.boolean().optional(),
+  normalizeTargetLufs: z.number().min(-24).max(-5).optional(),
+  maxQueueSize: z.number().int().min(10).max(2000).optional(),
+  djRoleId: z.string().nullable().optional(),
+});
+
+const globalSettingsPatchSchema = z.object({
+  rpcPresenceEnabled: z.boolean().optional(),
+  rpcActivityType: z.enum(['Listening', 'Playing', 'Watching', 'Custom']).optional(),
+  rpcTemplate: z.string().max(128).optional(),
+  rpcIdleText: z.string().max(128).optional(),
+  cacheEnabled: z.boolean().optional(),
+  cacheMaxSizeMb: z.number().int().min(64).max(102400).optional(),
+  precacheConcurrency: z.number().int().min(1).max(8).optional(),
+  ytdlpCookiesPath: z.string().max(500).optional(),
+});
+
+const enqueueItemSchema = z.object({
+  trackKey: z.string().optional(),
+  title: z.string().min(1),
+  author: z.string().default('未知作者'),
+  url: z.string().url(),
+  durationSec: z.number().int().min(0).default(0),
+  thumbnail: z.string().nullable().optional(),
+  source: z.string().default('web'),
+});
+
+export function createWebServer(deps: WebServerDeps) {
+  const { config, db, players, cache, ytdlp, actionLogs, panelManager, presenceManager, bot } = deps;
+
+  const authConfig: AuthConfig = {
+    adminPassword: config.webAdminPassword,
+    apiToken: config.webApiToken,
+    sessionSecret: config.webSessionSecret,
+  };
+
+  const app: Express = express();
+  app.use(express.json({ limit: '2mb' }));
+  app.use(cookieParser());
+
+  const httpServer = http.createServer(app);
+  const io = new SocketIOServer(httpServer, {
+    cors: { origin: true, credentials: true },
+  });
+
+  // Socket.IO authentication middleware
+  io.use((socket, next) => {
+    const authToken = typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : '';
+    const headers: Record<string, string | string[] | undefined> = { ...socket.handshake.headers };
+    if (authToken && !headers.authorization) {
+      headers.authorization = `Bearer ${authToken}`;
+    }
+    if (isRequestAuthorized({ headers }, authConfig)) {
+      next();
+    } else {
+      next(new Error('UNAUTHORIZED'));
+    }
+  });
+
+  io.on('connection', (socket) => {
+    socket.on('guild:subscribe', (guildId: string) => {
+      if (typeof guildId !== 'string' || !guildId) return;
+      for (const room of socket.rooms) {
+        if (room.startsWith('guild:')) socket.leave(room);
+      }
+      socket.join(`guild:${guildId}`);
+      socket.emit('player:state', players.getOrCreate(guildId).getSnapshot());
+    });
+  });
+
+  const onState = (snap: GuildPlayerSnapshot) => {
+    io.to(`guild:${snap.guildId}`).emit('player:state', snap);
+  };
+  const onTick = (snap: GuildPlayerSnapshot) => {
+    io.to(`guild:${snap.guildId}`).emit('player:state', snap);
+  };
+  const onLog = (entry: ActionLogEntry) => {
+    io.to(`guild:${entry.guildId}`).emit('action:log', entry);
+  };
+
+  players.on('stateUpdate', onState);
+  players.on('tick', onTick);
+  actionLogs.on('log', onLog);
+
+  // ==================== Public Auth & Health Endpoints ====================
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      discordReady: bot.isReady(),
+      uptimeSec: Math.floor(process.uptime()),
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const valid =
+      (password.length > 0 && safeEqual(password, authConfig.adminPassword)) ||
+      (password.length > 0 && authConfig.apiToken.length > 0 && safeEqual(password, authConfig.apiToken));
+
+    if (!valid) {
+      res.status(401).json({ error: '密碼或 API Token 錯誤。' });
+      return;
+    }
+
+    const token = signSessionToken(authConfig.sessionSecret);
+    res.cookie(SESSION_COOKIE_NAME, token, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: req.secure,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+      path: '/',
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    res.json({
+      authenticated: isRequestAuthorized(req, authConfig),
+    });
+  });
+
+  // ==================== Protected API Router ====================
+
+  const api = express.Router();
+  api.use(createRequireAuthMiddleware(authConfig));
+
+  api.get('/bot', (_req, res) => {
+    const user = bot.client?.user;
+    res.json({
+      ready: bot.isReady(),
+      tag: user?.tag ?? null,
+      avatarUrl: user?.displayAvatarURL?.() ?? null,
+      apiTokenHint: authConfig.apiToken ? `${authConfig.apiToken.slice(0, 6)}••••` : null,
+    });
+  });
+
+  api.get('/guilds', (_req, res) => {
+    res.json({ guilds: bot.listGuildSummaries() });
+  });
+
+  api.get('/guilds/:guildId/state', (req, res) => {
+    const snap = players.getOrCreate(req.params.guildId).getSnapshot();
+    res.json(snap);
+  });
+
+  api.post('/guilds/:guildId/voice/join', async (req, res) => {
+    const channelId = typeof req.body?.channelId === 'string' ? req.body.channelId : '';
+    if (!channelId) {
+      res.status(400).json({ error: '請提供 channelId。' });
+      return;
+    }
+    try {
+      const { channelName } = await bot.joinVoiceChannelById(req.params.guildId, channelId);
+      await actionLogs.log({
+        guildId: req.params.guildId,
+        actorId: 'web-admin',
+        actorName: 'Web Admin',
+        source: 'web',
+        action: '加入語音頻道',
+        details: `從網頁後台加入語音頻道「${channelName}」`,
+      });
+      res.json({ ok: true, state: players.getOrCreate(req.params.guildId).getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  api.post('/guilds/:guildId/voice/leave', async (req, res) => {
+    const player = players.getOrCreate(req.params.guildId);
+    player.disconnect(false);
+    await actionLogs.log({
+      guildId: req.params.guildId,
+      actorId: 'web-admin',
+      actorName: 'Web Admin',
+      source: 'web',
+      action: '離開語音頻道',
+      details: '從網頁後台離開語音頻道（保留佇列）',
+    });
+    res.json({ ok: true, state: player.getSnapshot() });
+  });
+
+  api.post('/guilds/:guildId/player/resolve', async (req, res) => {
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    if (!query) {
+      res.status(400).json({ error: '請輸入音樂網址或關鍵字。' });
+      return;
+    }
+    try {
+      const analysis = analyzeInputUrl(query);
+      if (analysis.isPlaylist) {
+        const playlist = await ytdlp.inspectPlaylist(query);
+        res.json({ type: 'playlist', playlist });
+        return;
+      }
+      if (!analysis.isUrl && req.body?.mode === 'search') {
+        const results = await ytdlp.searchTracks(query, 10);
+        res.json({ type: 'search', results });
+        return;
+      }
+      const track = await ytdlp.resolveSingleTrack(query, { id: 'web-admin', name: 'Web Admin' });
+      res.json({ type: 'track', track });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  api.post('/guilds/:guildId/player/enqueue', async (req, res) => {
+    const schema = z.object({
+      tracks: z.array(enqueueItemSchema).min(1).max(200),
+      playNext: z.boolean().optional(),
+      voiceChannelId: z.string().optional(),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: '曲目資料格式不正確。', issues: parsed.error.issues });
+      return;
+    }
+
+    const guildId = req.params.guildId;
+    const player = players.getOrCreate(guildId);
+
+    try {
+      if (!player.getVoiceChannelId() && parsed.data.voiceChannelId) {
+        await bot.joinVoiceChannelById(guildId, parsed.data.voiceChannelId);
+      }
+
+      const now = Date.now();
+      const tracks: Track[] = parsed.data.tracks.map((item) => ({
+        id: crypto.randomUUID(),
+        trackKey: item.trackKey || buildTrackKey(item.url),
+        title: item.title,
+        author: item.author,
+        url: item.url,
+        durationSec: item.durationSec,
+        thumbnail: item.thumbnail ?? null,
+        source: item.source,
+        requesterId: 'web-admin',
+        requesterName: 'Web Admin',
+        addedAt: now,
+        cacheState: 'idle',
+        cacheProgress: 0,
+      }));
+
+      const { added, rejectedCount } = player.enqueue(tracks, parsed.data.playNext ?? false);
+      const summary =
+        added.length === 1
+          ? `加入「${truncate(added[0].title, 60)}」(${formatDuration(added[0].durationSec)})`
+          : `批次加入 ${added.length} 首曲目${rejectedCount > 0 ? `（略過 ${rejectedCount} 首）` : ''}`;
+
+      await actionLogs.log({
+        guildId,
+        actorId: 'web-admin',
+        actorName: 'Web Admin',
+        source: 'web',
+        action: parsed.data.playNext ? '插播點歌' : '新增歌曲至佇列',
+        details: summary,
+      });
+
+      res.json({ ok: true, addedCount: added.length, rejectedCount, state: player.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  api.post('/guilds/:guildId/player/control', async (req, res) => {
+    const guildId = req.params.guildId;
+    const player = players.getOrCreate(guildId);
+    const action = typeof req.body?.action === 'string' ? req.body.action : '';
+    const value = req.body?.value;
+
+    try {
+      let details = '';
+      switch (action) {
+        case 'pause':
+          player.pause();
+          details = '暫停播放';
+          break;
+        case 'resume':
+          player.resume();
+          details = '繼續播放';
+          break;
+        case 'toggle': {
+          const st = player.togglePause();
+          details = st === 'paused' ? '暫停播放' : '繼續播放';
+          break;
+        }
+        case 'skip': {
+          const cnt = typeof value === 'number' ? value : 1;
+          const skipped = await player.skip(cnt);
+          details = skipped ? `跳過「${truncate(skipped.title, 50)}」` : '跳過';
+          break;
+        }
+        case 'previous': {
+          const prev = await player.previous();
+          details = prev ? `切換至「${truncate(prev.title, 50)}」` : '重播';
+          break;
+        }
+        case 'stop':
+          player.stop();
+          details = '停止播放並清空佇列';
+          break;
+        case 'seek': {
+          const sec = Number(value);
+          if (!Number.isFinite(sec) || sec < 0) {
+            res.status(400).json({ error: '無效的跳轉秒數。' });
+            return;
+          }
+          await player.seek(sec);
+          details = `跳轉至 ${formatDuration(sec)}`;
+          break;
+        }
+        case 'volume': {
+          const vol = player.setVolume(Number(value));
+          details = `音量設為 ${vol}%`;
+          break;
+        }
+        case 'loop': {
+          const mode = (['off', 'track', 'queue'].includes(value) ? value : 'off') as LoopMode;
+          player.setLoopMode(mode);
+          details = `循環模式設為 ${mode}`;
+          break;
+        }
+        case 'shuffle': {
+          const n = player.shuffleQueue();
+          details = `隨機打亂 ${n} 首佇列曲目`;
+          break;
+        }
+        case 'clear': {
+          const n = player.clearQueue();
+          details = `清空 ${n} 首佇列曲目`;
+          break;
+        }
+        default:
+          res.status(400).json({ error: `不支援的控制指令：${action}` });
+          return;
+      }
+
+      await actionLogs.log({
+        guildId,
+        actorId: 'web-admin',
+        actorName: 'Web Admin',
+        source: 'web',
+        action: `播放控制 (${action})`,
+        details,
+      });
+
+      res.json({ ok: true, state: player.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  api.post('/guilds/:guildId/queue/remove', async (req, res) => {
+    const guildId = req.params.guildId;
+    const player = players.getOrCreate(guildId);
+    const ids = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : null;
+    const indices = Array.isArray(req.body?.indices) ? (req.body.indices as number[]) : null;
+
+    const removed = ids
+      ? player.removeTracksByIds(ids)
+      : indices
+        ? player.removeTracksByIndices(indices)
+        : [];
+
+    if (removed.length > 0) {
+      await actionLogs.log({
+        guildId,
+        actorId: 'web-admin',
+        actorName: 'Web Admin',
+        source: 'web',
+        action: '從佇列移除曲目',
+        details: `移除 ${removed.length} 首：${removed.slice(0, 3).map((t) => truncate(t.title, 35)).join('、')}`,
+      });
+    }
+
+    res.json({ ok: true, removedCount: removed.length, state: player.getSnapshot() });
+  });
+
+  api.post('/guilds/:guildId/queue/move', async (req, res) => {
+    const from = Number(req.body?.from);
+    const to = Number(req.body?.to);
+    const player = players.getOrCreate(req.params.guildId);
+    const ok = player.moveTrack(from, to);
+    if (!ok) {
+      res.status(400).json({ error: '無效的佇列索引。' });
+      return;
+    }
+    await actionLogs.log({
+      guildId: req.params.guildId,
+      actorId: 'web-admin',
+      actorName: 'Web Admin',
+      source: 'web',
+      action: '調整佇列順序',
+      details: `將第 ${from + 1} 首移動至第 ${to + 1} 首`,
+    });
+    res.json({ ok: true, state: player.getSnapshot() });
+  });
+
+  api.get('/guilds/:guildId/settings', (req, res) => {
+    res.json(db.getGuildSettings(req.params.guildId));
+  });
+
+  api.put('/guilds/:guildId/settings', async (req, res) => {
+    const parsed = guildSettingsPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: '設定參數格式錯誤。', issues: parsed.error.issues });
+      return;
+    }
+    const guildId = req.params.guildId;
+    const prev = db.getGuildSettings(guildId);
+    const updated = db.updateGuildSettings(guildId, parsed.data);
+
+    const normChanged =
+      prev.normalizeVolume !== updated.normalizeVolume ||
+      prev.normalizeTargetLufs !== updated.normalizeTargetLufs;
+
+    players.getOrCreate(guildId).onSettingsChanged(normChanged);
+    presenceManager.refreshAll();
+    panelManager.scheduleRefresh(guildId, 200);
+
+    await actionLogs.log({
+      guildId,
+      actorId: 'web-admin',
+      actorName: 'Web Admin',
+      source: 'web',
+      action: '更新伺服器設定',
+      details: Object.keys(parsed.data).join(', '),
+    });
+
+    res.json(updated);
+  });
+
+  api.post('/guilds/:guildId/control-panel/deploy', async (req, res) => {
+    const channelId = typeof req.body?.channelId === 'string' ? req.body.channelId : '';
+    if (!channelId) {
+      res.status(400).json({ error: '請選擇目標文字頻道。' });
+      return;
+    }
+    try {
+      const result = await panelManager.deployControlPanel(req.params.guildId, channelId);
+      await actionLogs.log({
+        guildId: req.params.guildId,
+        actorId: 'web-admin',
+        actorName: 'Web Admin',
+        source: 'web',
+        action: '部署播放狀態控制面板',
+        details: `頻道 ID：${channelId}`,
+      });
+      res.json({ ok: true, ...result, settings: db.getGuildSettings(req.params.guildId) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  api.get('/guilds/:guildId/logs', (req, res) => {
+    const limit = Number(req.query.limit ?? 50);
+    const offset = Number(req.query.offset ?? 0);
+    const source = (typeof req.query.source === 'string' ? req.query.source : 'all') as ActionSource | 'all';
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    const logs = db.listActionLogs(req.params.guildId, { limit, offset, source, search });
+    res.json({ logs });
+  });
+
+  // Global & RPC & Cache endpoints
+  api.get('/global/settings', (_req, res) => {
+    res.json(db.getGlobalSettings());
+  });
+
+  api.put('/global/settings', (req, res) => {
+    const parsed = globalSettingsPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: '全域設定格式錯誤。', issues: parsed.error.issues });
+      return;
+    }
+    const updated = db.updateGlobalSettings(parsed.data);
+    presenceManager.refreshAll();
+    cache.enforceQuota();
+    res.json(updated);
+  });
+
+  api.get('/cache', (_req, res) => {
+    res.json(cache.getStats());
+  });
+
+  api.post('/cache/prune', (_req, res) => {
+    const result = cache.pruneUnused();
+    res.json({
+      ok: true,
+      ...result,
+      freedFormatted: formatBytes(result.freedBytes),
+      stats: cache.getStats(),
+    });
+  });
+
+  api.delete('/cache/:trackKey', (req, res) => {
+    try {
+      const removed = cache.deleteEntry(req.params.trackKey);
+      res.json({ ok: removed, stats: cache.getStats() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.use('/api', api);
+
+  // Serve built React SPA if present
+  const resolvedStaticDir = deps.staticDir ?? path.resolve(process.cwd(), 'dist', 'web');
+  if (fs.existsSync(resolvedStaticDir)) {
+    app.use(express.static(resolvedStaticDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/socket.io/')) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(resolvedStaticDir, 'index.html'));
+    });
+  }
+
+  return {
+    app,
+    httpServer,
+    io,
+    start(port = config.webPort, host = config.webHost): Promise<number> {
+      return new Promise((resolve) => {
+        httpServer.listen(port, host, () => {
+          const addr = httpServer.address();
+          const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+          console.log(`[Web] 網頁控制台已啟動：http://${host === '0.0.0.0' ? 'localhost' : host}:${actualPort}`);
+          resolve(actualPort);
+        });
+      });
+    },
+    stop(): Promise<void> {
+      players.off('stateUpdate', onState);
+      players.off('tick', onTick);
+      actionLogs.off('log', onLog);
+      return new Promise((resolve) => {
+        io.close();
+        httpServer.close(() => resolve());
+      });
+    },
+  };
+}

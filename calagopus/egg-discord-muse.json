@@ -1,0 +1,153 @@
+{
+  "_comment": "Calagopus / Pterodactyl / Pelican compatible Egg (PTDL_v2) for Discord Muse",
+  "meta": {
+    "version": "PTDL_v2",
+    "update_url": null
+  },
+  "exported_at": "2026-12-07T00:00:00+00:00",
+  "name": "Discord Muse Music Bot",
+  "author": "admin@discord-muse.local",
+  "description": "Discord 音樂機器人，支援完整網頁控制後台、Discord 指令與常駐控制頻道、個人專屬佇列移除選單、&list= 合輯選單、EBU R128 標準化音量、持久化 LRU 預先緩存、頻道無人暫停與倒數退出，以及 Bot / 語音頻道 RPC 狀態顯示。",
+  "features": null,
+  "docker_images": {
+    "Node.js 24 (Recommended)": "ghcr.io/pterodactyl/yolks:nodejs_24",
+    "Node.js 22": "ghcr.io/pterodactyl/yolks:nodejs_22"
+  },
+  "file_denylist": [],
+  "startup": "if [ \"{{AUTO_UPDATE}}\" = \"1\" ] && [ -d .git ]; then git pull && npm install && npm --prefix web install && npm run build; fi; WEB_PORT={{SERVER_PORT}} node dist/index.js",
+  "config": {
+    "files": "{}",
+    "startup": "{\r\n    \"done\": \"Discord Muse is ready\"\r\n}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/bash\nset -e\n\napt-get update -y\napt-get install -y git curl ca-certificates\n\nmkdir -p /mnt/server/data/bin /mnt/server/data/cache\ncd /mnt/server\n\nif [ -n \"${GIT_REPO}\" ]; then\n  if [ ! -d /mnt/server/.git ]; then\n    git clone --branch \"${GIT_BRANCH:-main}\" --single-branch \"${GIT_REPO}\" /mnt/server/tmp_clone\n    cp -a /mnt/server/tmp_clone/. /mnt/server/\n    rm -rf /mnt/server/tmp_clone\n  else\n    git fetch origin \"${GIT_BRANCH:-main}\"\n    git reset --hard \"origin/${GIT_BRANCH:-main}\"\n  fi\nfi\n\nARCH=$(uname -m)\nif [ \"$ARCH\" = \"aarch64\" ] || [ \"$ARCH\" = \"arm64\" ]; then\n  YTDLP_ASSET=\"yt-dlp_linux_aarch64\"\nelse\n  YTDLP_ASSET=\"yt-dlp_linux\"\nfi\n\necho \"Downloading yt-dlp (${YTDLP_ASSET})...\"\ncurl -fsSL \"https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YTDLP_ASSET}\" -o /mnt/server/data/bin/yt-dlp\nchmod +x /mnt/server/data/bin/yt-dlp\n\nif [ -f /mnt/server/package.json ]; then\n  npm install\n  if [ -d /mnt/server/web ]; then\n    npm --prefix /mnt/server/web install\n  fi\n  npm run build\nfi\n\necho \"Discord Muse installation complete!\"",
+      "container": "node:24-bookworm-slim",
+      "entrypoint": "bash"
+    }
+  },
+  "variables": [
+    {
+      "name": "Discord Bot Token",
+      "description": "Discord Developer Portal 取得的機器人 Token。",
+      "env_variable": "DISCORD_TOKEN",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Discord Client ID",
+      "description": "Discord Application ID（用於自動註冊 Slash 指令）。",
+      "env_variable": "DISCORD_CLIENT_ID",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Discord Dev Guild ID (Optional)",
+      "description": "選填：填寫伺服器 ID 可立即於該伺服器同步 Slash 指令，留空則全域註冊。",
+      "env_variable": "DISCORD_DEV_GUILD_ID",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Web Admin Password",
+      "description": "登入網頁控制後台使用的管理員密碼，請務必修改為強密碼。",
+      "env_variable": "WEB_ADMIN_PASSWORD",
+      "default_value": "changeme123",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|min:4",
+      "field_type": "text"
+    },
+    {
+      "name": "Web API Token (Optional)",
+      "description": "選填：固定 API Bearer Token（留空將於初次啟動自動產生並儲存於 data/.api_token）。",
+      "env_variable": "WEB_API_TOKEN",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Cache Max Size (MB)",
+      "description": "持久化音樂預先緩存磁碟容量上限（超過時自動以 LRU 淘汰未在佇列中的舊檔）。",
+      "env_variable": "CACHE_MAX_SIZE_MB",
+      "default_value": "2048",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|integer|between:64,102400",
+      "field_type": "text"
+    },
+    {
+      "name": "Pre-cache Concurrency",
+      "description": "背景同時預先緩存的曲目下載數量 (1-8)。",
+      "env_variable": "PRECACHE_CONCURRENCY",
+      "default_value": "2",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|integer|between:1,8",
+      "field_type": "text"
+    },
+    {
+      "name": "Default Empty Channel Timeout (Seconds)",
+      "description": "語音頻道無人後開始倒數退出的預設秒數（0 為不自動退出，各伺服器可個別覆寫）。",
+      "env_variable": "DEFAULT_EMPTY_TIMEOUT_SEC",
+      "default_value": "180",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|integer|between:0,86400",
+      "field_type": "text"
+    },
+    {
+      "name": "yt-dlp Cookies Path (Optional)",
+      "description": "選填：YouTube cookies.txt 路徑（例如 /home/container/data/cookies.txt）。",
+      "env_variable": "YTDLP_COOKIES_PATH",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Git Repository URL",
+      "description": "選填：自動拉取 Discord_Muse 原始碼的 Git 網址（若手動上傳檔案可留空）。",
+      "env_variable": "GIT_REPO",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Git Branch",
+      "description": "安裝與自動更新使用的 Git 分支名稱。",
+      "env_variable": "GIT_BRANCH",
+      "default_value": "main",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Auto Update on Startup",
+      "description": "設為 1 時每次開機自動執行 git pull 並重新建置；設為 0 關閉。",
+      "env_variable": "AUTO_UPDATE",
+      "default_value": "0",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|boolean",
+      "field_type": "text"
+    }
+  ]
+}

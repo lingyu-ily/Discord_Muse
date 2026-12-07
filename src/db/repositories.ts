@@ -1,0 +1,426 @@
+import { DatabaseSync } from 'node:sqlite';
+import { openSqliteDatabase } from './database.js';
+import type {
+  ActionLogEntry,
+  ActionReplyMode,
+  ActionSource,
+  CacheEntry,
+  GlobalSettings,
+  GuildSettings,
+  LoopMode,
+  LoudnessInfo,
+  RpcActivityType,
+  Track,
+} from '../types/music.js';
+
+export interface DatabaseDefaults {
+  cacheMaxSizeMb?: number;
+  precacheConcurrency?: number;
+  emptyChannelTimeoutSec?: number;
+  ytdlpCookiesPath?: string;
+}
+
+export class AppDatabase {
+  private readonly db: DatabaseSync;
+  private readonly defaults: Required<DatabaseDefaults>;
+
+  constructor(dbPath: string, defaults: DatabaseDefaults = {}) {
+    this.db = openSqliteDatabase(dbPath);
+    this.defaults = {
+      cacheMaxSizeMb: defaults.cacheMaxSizeMb ?? 2048,
+      precacheConcurrency: defaults.precacheConcurrency ?? 2,
+      emptyChannelTimeoutSec: defaults.emptyChannelTimeoutSec ?? 180,
+      ytdlpCookiesPath: defaults.ytdlpCookiesPath ?? '',
+    };
+
+    // Seed global_settings row once using env/egg defaults on fresh database
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO global_settings (id, cache_max_size_mb, precache_concurrency, ytdlp_cookies_path)
+         VALUES (1, ?, ?, ?)`,
+      )
+      .run(
+        this.defaults.cacheMaxSizeMb,
+        this.defaults.precacheConcurrency,
+        this.defaults.ytdlpCookiesPath,
+      );
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // ==================== Global Settings ====================
+
+  getGlobalSettings(): GlobalSettings {
+    const row = this.db
+      .prepare('SELECT * FROM global_settings WHERE id = 1')
+      .get() as Record<string, unknown>;
+
+    return {
+      rpcPresenceEnabled: Boolean(row.rpc_presence_enabled),
+      rpcActivityType: (row.rpc_activity_type as RpcActivityType) || 'Listening',
+      rpcTemplate: String(row.rpc_template ?? '{title} - {author}'),
+      rpcIdleText: String(row.rpc_idle_text ?? '/play 點歌 | Discord Muse'),
+      cacheEnabled: Boolean(row.cache_enabled),
+      cacheMaxSizeMb: Number(row.cache_max_size_mb ?? this.defaults.cacheMaxSizeMb),
+      precacheConcurrency: Number(row.precache_concurrency ?? this.defaults.precacheConcurrency),
+      ytdlpCookiesPath: String(row.ytdlp_cookies_path ?? ''),
+    };
+  }
+
+  updateGlobalSettings(patch: Partial<GlobalSettings>): GlobalSettings {
+    const cur = this.getGlobalSettings();
+    const next: GlobalSettings = { ...cur, ...patch };
+    this.db
+      .prepare(
+        `UPDATE global_settings SET
+          rpc_presence_enabled = ?,
+          rpc_activity_type = ?,
+          rpc_template = ?,
+          rpc_idle_text = ?,
+          cache_enabled = ?,
+          cache_max_size_mb = ?,
+          precache_concurrency = ?,
+          ytdlp_cookies_path = ?
+        WHERE id = 1`,
+      )
+      .run(
+        next.rpcPresenceEnabled ? 1 : 0,
+        next.rpcActivityType,
+        next.rpcTemplate,
+        next.rpcIdleText,
+        next.cacheEnabled ? 1 : 0,
+        Math.max(64, Math.min(102400, Math.round(next.cacheMaxSizeMb))),
+        Math.max(1, Math.min(8, Math.round(next.precacheConcurrency))),
+        next.ytdlpCookiesPath,
+      );
+    return this.getGlobalSettings();
+  }
+
+  // ==================== Guild Settings ====================
+
+  getGuildSettings(guildId: string): GuildSettings {
+    let row = this.db
+      .prepare('SELECT * FROM guild_settings WHERE guild_id = ?')
+      .get(guildId) as Record<string, unknown> | undefined;
+
+    if (!row) {
+      this.db
+        .prepare(
+          `INSERT INTO guild_settings (guild_id, empty_channel_timeout_sec) VALUES (?, ?)`,
+        )
+        .run(guildId, this.defaults.emptyChannelTimeoutSec);
+      row = this.db
+        .prepare('SELECT * FROM guild_settings WHERE guild_id = ?')
+        .get(guildId) as Record<string, unknown>;
+    }
+
+    let logSources: ActionSource[] = ['discord', 'web', 'system'];
+    try {
+      const parsed = JSON.parse(String(row.log_sources_json ?? '[]'));
+      if (Array.isArray(parsed)) {
+        logSources = parsed.filter(
+          (s): s is ActionSource => s === 'discord' || s === 'web' || s === 'system',
+        );
+      }
+    } catch {
+      // keep default
+    }
+
+    return {
+      guildId: String(row.guild_id),
+      controlChannelId: row.control_channel_id ? String(row.control_channel_id) : null,
+      controlMessageId: row.control_message_id ? String(row.control_message_id) : null,
+      controlChannelDirectRequest: Boolean(row.control_channel_direct_request),
+      actionReplyMode: (row.action_reply_mode as ActionReplyMode) || 'ephemeral',
+      actionReplyDeleteSec: Number(row.action_reply_delete_sec ?? 10),
+      logChannelId: row.log_channel_id ? String(row.log_channel_id) : null,
+      logEnabled: Boolean(row.log_enabled),
+      logSources,
+      emptyChannelTimeoutSec: Number(row.empty_channel_timeout_sec ?? this.defaults.emptyChannelTimeoutSec),
+      autoResumeOnRejoin: Boolean(row.auto_resume_on_rejoin),
+      voiceStatusEnabled: Boolean(row.voice_status_enabled),
+      voiceStatusTemplate: String(row.voice_status_template ?? '🎵 {title}'),
+      defaultVolume: Number(row.default_volume ?? 100),
+      normalizeVolume: Boolean(row.normalize_volume),
+      normalizeTargetLufs: Number(row.normalize_target_lufs ?? -14),
+      maxQueueSize: Number(row.max_queue_size ?? 500),
+      djRoleId: row.dj_role_id ? String(row.dj_role_id) : null,
+    };
+  }
+
+  updateGuildSettings(guildId: string, patch: Partial<Omit<GuildSettings, 'guildId'>>): GuildSettings {
+    const cur = this.getGuildSettings(guildId);
+    const next: GuildSettings = { ...cur, ...patch, guildId };
+    this.db
+      .prepare(
+        `UPDATE guild_settings SET
+          control_channel_id = ?,
+          control_message_id = ?,
+          control_channel_direct_request = ?,
+          action_reply_mode = ?,
+          action_reply_delete_sec = ?,
+          log_channel_id = ?,
+          log_enabled = ?,
+          log_sources_json = ?,
+          empty_channel_timeout_sec = ?,
+          auto_resume_on_rejoin = ?,
+          voice_status_enabled = ?,
+          voice_status_template = ?,
+          default_volume = ?,
+          normalize_volume = ?,
+          normalize_target_lufs = ?,
+          max_queue_size = ?,
+          dj_role_id = ?
+        WHERE guild_id = ?`,
+      )
+      .run(
+        next.controlChannelId,
+        next.controlMessageId,
+        next.controlChannelDirectRequest ? 1 : 0,
+        next.actionReplyMode,
+        Math.max(2, Math.min(300, Math.round(next.actionReplyDeleteSec))),
+        next.logChannelId,
+        next.logEnabled ? 1 : 0,
+        JSON.stringify(next.logSources),
+        Math.max(0, Math.min(86400, Math.round(next.emptyChannelTimeoutSec))),
+        next.autoResumeOnRejoin ? 1 : 0,
+        next.voiceStatusEnabled ? 1 : 0,
+        next.voiceStatusTemplate,
+        Math.max(0, Math.min(150, Math.round(next.defaultVolume))),
+        next.normalizeVolume ? 1 : 0,
+        Math.max(-24, Math.min(-5, Number(next.normalizeTargetLufs))),
+        Math.max(10, Math.min(2000, Math.round(next.maxQueueSize))),
+        next.djRoleId,
+        guildId,
+      );
+    return this.getGuildSettings(guildId);
+  }
+
+  // ==================== Cache Entries ====================
+
+  private mapCacheRow(row: Record<string, unknown>): CacheEntry {
+    let loudness: LoudnessInfo | null = null;
+    if (row.loudness_json) {
+      try {
+        loudness = JSON.parse(String(row.loudness_json)) as LoudnessInfo;
+      } catch {
+        loudness = null;
+      }
+    }
+    return {
+      trackKey: String(row.track_key),
+      sourceUrl: String(row.source_url),
+      title: String(row.title),
+      author: String(row.author),
+      durationSec: Number(row.duration_sec ?? 0),
+      thumbnail: row.thumbnail ? String(row.thumbnail) : null,
+      filePath: String(row.file_path),
+      fileSizeBytes: Number(row.file_size_bytes ?? 0),
+      loudness,
+      lastAccessedAt: Number(row.last_accessed_at),
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  getCacheEntry(trackKey: string): CacheEntry | null {
+    const row = this.db
+      .prepare('SELECT * FROM cache_entries WHERE track_key = ?')
+      .get(trackKey) as Record<string, unknown> | undefined;
+    return row ? this.mapCacheRow(row) : null;
+  }
+
+  listCacheEntries(orderBy: 'lru' | 'recent' = 'recent'): CacheEntry[] {
+    const sql =
+      orderBy === 'lru'
+        ? 'SELECT * FROM cache_entries ORDER BY last_accessed_at ASC'
+        : 'SELECT * FROM cache_entries ORDER BY last_accessed_at DESC';
+    const rows = this.db.prepare(sql).all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapCacheRow(r));
+  }
+
+  upsertCacheEntry(entry: CacheEntry): void {
+    this.db
+      .prepare(
+        `INSERT INTO cache_entries (
+          track_key, source_url, title, author, duration_sec, thumbnail,
+          file_path, file_size_bytes, loudness_json, last_accessed_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(track_key) DO UPDATE SET
+          source_url = excluded.source_url,
+          title = excluded.title,
+          author = excluded.author,
+          duration_sec = excluded.duration_sec,
+          thumbnail = excluded.thumbnail,
+          file_path = excluded.file_path,
+          file_size_bytes = excluded.file_size_bytes,
+          loudness_json = COALESCE(excluded.loudness_json, cache_entries.loudness_json),
+          last_accessed_at = excluded.last_accessed_at`,
+      )
+      .run(
+        entry.trackKey,
+        entry.sourceUrl,
+        entry.title,
+        entry.author,
+        entry.durationSec,
+        entry.thumbnail,
+        entry.filePath,
+        entry.fileSizeBytes,
+        entry.loudness ? JSON.stringify(entry.loudness) : null,
+        entry.lastAccessedAt,
+        entry.createdAt,
+      );
+  }
+
+  updateCacheLoudness(trackKey: string, loudness: LoudnessInfo): void {
+    this.db
+      .prepare('UPDATE cache_entries SET loudness_json = ? WHERE track_key = ?')
+      .run(JSON.stringify(loudness), trackKey);
+  }
+
+  touchCacheEntry(trackKey: string, now = Date.now()): void {
+    this.db
+      .prepare('UPDATE cache_entries SET last_accessed_at = ? WHERE track_key = ?')
+      .run(now, trackKey);
+  }
+
+  deleteCacheEntry(trackKey: string): void {
+    this.db.prepare('DELETE FROM cache_entries WHERE track_key = ?').run(trackKey);
+  }
+
+  getTotalCacheBytes(): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(SUM(file_size_bytes), 0) AS total FROM cache_entries')
+      .get() as Record<string, unknown>;
+    return Number(row.total ?? 0);
+  }
+
+  // ==================== Action Logs ====================
+
+  insertActionLog(entry: Omit<ActionLogEntry, 'id'>): ActionLogEntry {
+    const res = this.db
+      .prepare(
+        `INSERT INTO action_logs (guild_id, actor_id, actor_name, source, action, details, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.guildId,
+        entry.actorId,
+        entry.actorName,
+        entry.source,
+        entry.action,
+        entry.details,
+        entry.createdAt,
+      );
+
+    // Retain most recent 2000 logs per guild to keep DB compact
+    this.db
+      .prepare(
+        `DELETE FROM action_logs WHERE guild_id = ? AND id NOT IN (
+          SELECT id FROM action_logs WHERE guild_id = ? ORDER BY id DESC LIMIT 2000
+        )`,
+      )
+      .run(entry.guildId, entry.guildId);
+
+    return {
+      id: Number(res.lastInsertRowid),
+      ...entry,
+    };
+  }
+
+  listActionLogs(
+    guildId: string,
+    options: { limit?: number; offset?: number; source?: ActionSource | 'all'; search?: string } = {},
+  ): ActionLogEntry[] {
+    const limit = Math.max(1, Math.min(200, options.limit ?? 50));
+    const offset = Math.max(0, options.offset ?? 0);
+    const clauses = ['guild_id = ?'];
+    const params: (string | number)[] = [guildId];
+
+    if (options.source && options.source !== 'all') {
+      clauses.push('source = ?');
+      params.push(options.source);
+    }
+    if (options.search && options.search.trim().length > 0) {
+      clauses.push('(actor_name LIKE ? OR action LIKE ? OR details LIKE ?)');
+      const q = `%${options.search.trim()}%`;
+      params.push(q, q, q);
+    }
+
+    params.push(limit, offset);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM action_logs WHERE ${clauses.join(' AND ')} ORDER BY id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params) as Record<string, unknown>[];
+
+    return rows.map((r) => ({
+      id: Number(r.id),
+      guildId: String(r.guild_id),
+      actorId: String(r.actor_id),
+      actorName: String(r.actor_name),
+      source: r.source as ActionSource,
+      action: String(r.action),
+      details: String(r.details),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  // ==================== Persisted Guild Queue ====================
+
+  saveGuildQueue(
+    guildId: string,
+    currentTrack: Track | null,
+    queue: Track[],
+    loopMode: LoopMode,
+    volume: number,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO guild_queues (guild_id, current_track_json, queue_json, loop_mode, volume, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(guild_id) DO UPDATE SET
+           current_track_json = excluded.current_track_json,
+           queue_json = excluded.queue_json,
+           loop_mode = excluded.loop_mode,
+           volume = excluded.volume,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        guildId,
+        currentTrack ? JSON.stringify(currentTrack) : null,
+        JSON.stringify(queue),
+        loopMode,
+        volume,
+        Date.now(),
+      );
+  }
+
+  loadGuildQueue(guildId: string): {
+    currentTrack: Track | null;
+    queue: Track[];
+    loopMode: LoopMode;
+    volume: number;
+  } | null {
+    const row = this.db
+      .prepare('SELECT * FROM guild_queues WHERE guild_id = ?')
+      .get(guildId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    try {
+      const currentTrack = row.current_track_json
+        ? (JSON.parse(String(row.current_track_json)) as Track)
+        : null;
+      const queue = JSON.parse(String(row.queue_json ?? '[]')) as Track[];
+      return {
+        currentTrack,
+        queue: Array.isArray(queue) ? queue : [],
+        loopMode: (row.loop_mode as LoopMode) || 'off',
+        volume: Number(row.volume ?? 100),
+      };
+    } catch {
+      return null;
+    }
+  }
+}

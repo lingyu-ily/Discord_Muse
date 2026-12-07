@@ -1,0 +1,11 @@
+services:
+  discord-muse:
+    build: .
+    container_name: discord-muse
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    volumes:
+      - ./data:/app/data

@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/playlistpickermodal.tsx","./src/pages/globalsettingspage.tsx","./src/pages/guildsettingspage.tsx","./src/pages/loginpage.tsx","./src/pages/logspage.tsx","./src/pages/playerpage.tsx"],"version":"5.9.3"}

@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+web/node_modules/
+
+# Build outputs
+dist/
+web/dist/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Runtime data (SQLite DB, cached audio, downloaded binaries, cookies)
+data/*
+!data/.gitkeep
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+graphify-out/
