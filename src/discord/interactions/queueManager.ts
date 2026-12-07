@@ -2,8 +2,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  EmbedBuilder,
-  MessageFlags,
+  ContainerBuilder,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
   type ButtonInteraction,
@@ -13,6 +12,15 @@ import {
 import type { PlayerManager } from '../../audio/playerManager.js';
 import type { ActionLogService } from '../../services/actionLogService.js';
 import { formatDuration, truncate } from '../../utils/format.js';
+import {
+  V2_COLORS,
+  createDivider,
+  createTextDisplay,
+  formatMarkdownLink,
+  toEphemeralV2,
+  toV2Payload,
+  type V2MessagePayload,
+} from '../v2Components.js';
 
 const PAGE_SIZE = 25;
 
@@ -21,7 +29,7 @@ export function buildEphemeralQueueManagerPayload(
   guildId: string,
   requestedPage = 0,
   notice?: string,
-) {
+): V2MessagePayload {
   const player = players.getOrCreate(guildId);
   const snap = player.getSnapshot();
   const queue = snap.queue;
@@ -30,25 +38,23 @@ export function buildEphemeralQueueManagerPayload(
   const start = page * PAGE_SIZE;
   const pageItems = queue.slice(start, start + PAGE_SIZE);
 
-  const embed = new EmbedBuilder()
-    .setColor(0x6366f1)
-    .setTitle(`🗂️ 佇列管理— 共 ${queue.length} 首`)
-    .setDescription(
-      [
-        notice ? `> ${notice}\n` : '',
-        snap.currentTrack
-          ? `**正在播放**：[${truncate(snap.currentTrack.title, 70)}](${snap.currentTrack.url}) \`[${formatDuration(snap.currentTrack.durationSec)}]\``
-          : '**正在播放**：無',
-        queue.length > 0
-          ? `從下方選單勾選一或多首曲目，即可**立即從佇列中移除**（第 ${page + 1} / ${totalPages} 頁）。`
-          : '目前佇列中沒有待播曲目。',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-    )
-    .setTimestamp();
+  const headerLines = [
+    `### 🗂️ 佇列管理 — 共 ${queue.length} 首`,
+    notice ? `> ${notice}` : null,
+    snap.currentTrack
+      ? `**正在播放**：${formatMarkdownLink(truncate(snap.currentTrack.title, 70), snap.currentTrack.url)} \`[${formatDuration(snap.currentTrack.durationSec)}]\``
+      : '**正在播放**：無',
+    queue.length > 0
+      ? `從下方選單勾選一或多首曲目，即可**立即從佇列中移除**（第 ${page + 1} / ${totalPages} 頁）。`
+      : '目前佇列中沒有待播曲目。',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
-  const components: Array<ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>> = [];
+  const container = new ContainerBuilder()
+    .setAccentColor(V2_COLORS.primary)
+    .addTextDisplayComponents(createTextDisplay(headerLines))
+    .addSeparatorComponents(createDivider(true));
 
   if (pageItems.length > 0) {
     const select = new StringSelectMenuBuilder()
@@ -63,13 +69,18 @@ export function buildEphemeralQueueManagerPayload(
           return new StringSelectMenuOptionBuilder()
             .setLabel(truncate(`#${globalNum} ${track.title}`, 98))
             .setDescription(
-              truncate(`${cacheIcon} ${track.author} • ${formatDuration(track.durationSec)} • ${track.requesterName}`, 98),
+              truncate(
+                `${cacheIcon} ${track.author} • ${formatDuration(track.durationSec)} • ${track.requesterName}`,
+                98,
+              ),
             )
             .setValue(track.id);
         }),
       );
 
-    components.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select));
+    container.addActionRowComponents(
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select),
+    );
   }
 
   const navRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -98,9 +109,13 @@ export function buildEphemeralQueueManagerPayload(
       .setStyle(ButtonStyle.Danger)
       .setDisabled(queue.length === 0),
   );
-  components.push(navRow);
 
-  return { embeds: [embed], components };
+  const updatedUnix = Math.floor(Date.now() / 1000);
+  container
+    .addActionRowComponents(navRow)
+    .addTextDisplayComponents(createTextDisplay(`-# 更新於 <t:${updatedUnix}:T>`));
+
+  return toV2Payload(container);
 }
 
 export async function openEphemeralQueueManager(
@@ -109,10 +124,7 @@ export async function openEphemeralQueueManager(
 ): Promise<void> {
   if (!interaction.guildId) return;
   const payload = buildEphemeralQueueManagerPayload(players, interaction.guildId, 0);
-  await interaction.reply({
-    ...payload,
-    flags: MessageFlags.Ephemeral,
-  });
+  await interaction.reply(toEphemeralV2(payload));
 }
 
 export async function handleQueueManagerInteraction(
@@ -131,7 +143,10 @@ export async function handleQueueManagerInteraction(
     const removed = player.removeTracksByIds(interaction.values);
     const summary =
       removed.length > 0
-        ? `已移除 ${removed.length} 首曲目：${removed.slice(0, 3).map((t) => `「${truncate(t.title, 35)}」`).join('、')}${removed.length > 3 ? ' 等' : ''}`
+        ? `已移除 ${removed.length} 首曲目：${removed
+            .slice(0, 3)
+            .map((t) => `「${truncate(t.title, 35)}」`)
+            .join('、')}${removed.length > 3 ? ' 等' : ''}`
         : '所選曲目已不在佇列中。';
 
     if (removed.length > 0) {
@@ -145,7 +160,12 @@ export async function handleQueueManagerInteraction(
       });
     }
 
-    const payload = buildEphemeralQueueManagerPayload(players, interaction.guildId, page, `✅ ${summary}`);
+    const payload = buildEphemeralQueueManagerPayload(
+      players,
+      interaction.guildId,
+      page,
+      `✅ ${summary}`,
+    );
     await interaction.update(payload);
     return true;
   }
@@ -167,7 +187,12 @@ export async function handleQueueManagerInteraction(
         action: '打亂佇列',
         details: `已隨機重新排序 ${count} 首待播曲目`,
       });
-      const payload = buildEphemeralQueueManagerPayload(players, interaction.guildId, 0, `🔀 已打亂 ${count} 首待播曲目`);
+      const payload = buildEphemeralQueueManagerPayload(
+        players,
+        interaction.guildId,
+        0,
+        `🔀 已打亂 ${count} 首待播曲目`,
+      );
       await interaction.update(payload);
       return true;
     }
@@ -182,7 +207,12 @@ export async function handleQueueManagerInteraction(
         action: '清空佇列',
         details: `已清空 ${count} 首待播曲目`,
       });
-      const payload = buildEphemeralQueueManagerPayload(players, interaction.guildId, 0, `🗑️ 已清空 ${count} 首待播曲目`);
+      const payload = buildEphemeralQueueManagerPayload(
+        players,
+        interaction.guildId,
+        0,
+        `🗑️ 已清空 ${count} 首待播曲目`,
+      );
       await interaction.update(payload);
       return true;
     }

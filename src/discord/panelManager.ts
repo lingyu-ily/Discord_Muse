@@ -1,4 +1,4 @@
-import type { Client, Message, TextBasedChannel } from 'discord.js';
+import { MessageFlags, type Client, type Message, type TextBasedChannel } from 'discord.js';
 import type { PlayerManager } from '../audio/playerManager.js';
 import type { AppDatabase } from '../db/repositories.js';
 import type { GuildPlayerSnapshot } from '../types/music.js';
@@ -93,13 +93,20 @@ export class ControlPanelManager {
       const payload = renderPlayerPanel(snap, settings, { isControlChannel: true });
 
       if (settings.controlMessageId) {
+        let fetchedMsg: Message | null = null;
         try {
-          const msg = await channel.messages.fetch(settings.controlMessageId);
-          await msg.edit(payload);
+          fetchedMsg = await channel.messages.fetch(settings.controlMessageId);
+          const isLegacyMessage = !fetchedMsg.flags.has(MessageFlags.IsComponentsV2);
+          await fetchedMsg.edit(
+            isLegacyMessage ? { content: null, embeds: [], ...payload } : payload,
+          );
           this.lastRenderedAt.set(guildId, Date.now());
           return;
         } catch {
-          // Message missing/deleted -> recreate cleanly below
+          // Legacy embed conversion rejected or message missing -> delete old message if still present & recreate cleanly
+          if (fetchedMsg) {
+            await fetchedMsg.delete().catch(() => undefined);
+          }
         }
       }
 

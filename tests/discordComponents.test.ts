@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { ComponentType, MessageFlags } from 'discord.js';
 import { BinaryManager } from '../src/audio/binaryManager.js';
 import { CacheManager } from '../src/audio/cacheManager.js';
 import { PlayerManager } from '../src/audio/playerManager.js';
@@ -14,22 +15,111 @@ import {
 } from '../src/discord/interactions/playlistPicker.js';
 import { buildEphemeralQueueManagerPayload } from '../src/discord/interactions/queueManager.js';
 import { renderPlayerPanel } from '../src/discord/panelRenderer.js';
+import {
+  V2_COLORS,
+  buildV2NoticePayload,
+  formatMarkdownLink,
+  toEphemeralV2,
+  type V2EphemeralPayload,
+  type V2MessagePayload,
+} from '../src/discord/v2Components.js';
+import {
+  buildActionLogPayload,
+  buildCacheStatusPayload,
+  buildQueueViewPayload,
+  buildSearchPickerPayload,
+  buildSettingsViewPayload,
+} from '../src/discord/views.js';
 import type { Track } from '../src/types/music.js';
 
-function assertUniqueCustomIds(components: Array<{ toJSON(): { components?: Array<{ custom_id?: string }> } }>) {
-  const seen = new Set<string>();
-  for (const row of components) {
-    const json = row.toJSON();
-    for (const comp of json.components ?? []) {
-      if (comp.custom_id) {
-        assert.ok(!seen.has(comp.custom_id), `Duplicate custom_id detected: ${comp.custom_id}`);
-        seen.add(comp.custom_id);
-      }
-    }
-  }
+interface SerializedComponent {
+  type?: number;
+  custom_id?: string;
+  content?: string;
+  media?: { url?: string };
+  accessory?: SerializedComponent;
+  components?: SerializedComponent[];
+  accent_color?: number;
 }
 
-function makeTrack(i: number): Track {
+function assertValidV2Payload(
+  payload: V2MessagePayload | V2EphemeralPayload,
+  options: { expectEphemeral?: boolean } = {},
+) {
+  assert.ok(!('embeds' in payload), 'Components V2 payload must not contain embeds');
+  assert.ok(!('content' in payload), 'Components V2 payload must not contain top-level content');
+
+  const flags = payload.flags;
+  if (Array.isArray(flags)) {
+    assert.ok(flags.includes(MessageFlags.IsComponentsV2), 'Payload flags must include IsComponentsV2');
+    if (options.expectEphemeral) {
+      assert.ok(flags.includes(MessageFlags.Ephemeral), 'Ephemeral V2 payload must include Ephemeral flag');
+    }
+  } else {
+    assert.equal(flags, MessageFlags.IsComponentsV2, 'Payload flags must be IsComponentsV2');
+    assert.ok(!options.expectEphemeral, 'Expected Ephemeral flag in payload');
+  }
+
+  assert.ok(payload.components.length > 0, 'Payload must include at least one V2 container');
+
+  const seenIds = new Set<string>();
+  const texts: string[] = [];
+  let totalComponents = 0;
+  let hasSection = false;
+  let hasThumbnail = false;
+
+  const visit = (node: SerializedComponent) => {
+    totalComponents++;
+
+    if (node.custom_id) {
+      assert.ok(!seenIds.has(node.custom_id), `Duplicate custom_id detected: ${node.custom_id}`);
+      seenIds.add(node.custom_id);
+    }
+
+    if (node.type === ComponentType.TextDisplay) {
+      assert.equal(typeof node.content, 'string', 'TextDisplay must have string content');
+      assert.ok((node.content?.length ?? 0) > 0, 'TextDisplay content must not be empty');
+      texts.push(node.content!);
+    }
+
+    if (node.type === ComponentType.Section) {
+      hasSection = true;
+      assert.ok(node.accessory, 'Section component must have an accessory');
+      visit(node.accessory);
+    }
+
+    if (node.type === ComponentType.Thumbnail) {
+      hasThumbnail = true;
+      assert.ok(
+        node.media?.url?.startsWith('http://') || node.media?.url?.startsWith('https://'),
+        `Thumbnail must have valid http(s) URL, got: ${node.media?.url}`,
+      );
+    }
+
+    for (const child of node.components ?? []) {
+      visit(child);
+    }
+  };
+
+  for (const root of payload.components) {
+    visit(root.toJSON() as SerializedComponent);
+  }
+
+  const allText = texts.join('\n');
+  assert.ok(totalComponents <= 40, `V2 component count exceeded 40 (got ${totalComponents})`);
+  assert.ok(allText.length <= 4000, `V2 cumulative text length exceeded 4000 (got ${allText.length})`);
+
+  return {
+    totalComponents,
+    totalTextLength: allText.length,
+    customIds: seenIds,
+    hasSection,
+    hasThumbnail,
+    allText,
+  };
+}
+
+function makeTrack(i: number, thumbnail: string | null = null): Track {
   return {
     id: `track-id-${i}`,
     trackKey: `yt_vid${i}`,
@@ -37,7 +127,7 @@ function makeTrack(i: number): Track {
     author: 'Artist',
     url: `https://www.youtube.com/watch?v=vid${i}`,
     durationSec: 180,
-    thumbnail: null,
+    thumbnail,
     source: 'youtube',
     requesterId: 'u1',
     requesterName: 'Tester',
@@ -47,7 +137,7 @@ function makeTrack(i: number): Track {
   };
 }
 
-test('Discord interactive payloads never produce duplicate component custom_ids', () => {
+test('Discord Components V2 payloads adhere to Discord API limits and unique custom_ids', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-muse-ui-test-'));
   const db = new AppDatabase(path.join(root, 'test.sqlite'));
   db.updateGlobalSettings({ cacheEnabled: false });
@@ -59,58 +149,78 @@ test('Discord interactive payloads never produce duplicate component custom_ids'
   try {
     const guildId = 'g-ui-test';
     const settings = db.getGuildSettings(guildId);
+    const globalSettings = db.getGlobalSettings();
     const player = players.getOrCreate(guildId);
 
-    // 1. Empty queue (0 tracks -> 1 page) + verify Embed section spacing
+    // 1. Idle control panel (no thumbnail -> no Section)
     const idlePanel = renderPlayerPanel(player.getSnapshot(), settings, { isControlChannel: true });
-    assertUniqueCustomIds(idlePanel.components);
-    const idleEmbed = idlePanel.embeds[0].toJSON();
-    assert.ok(idleEmbed.description?.includes('\n\n'), 'Idle description blocks should be separated by a blank line');
-    assert.ok(idleEmbed.description?.endsWith('\n\u200B'), 'Idle description should end with spacer before fields');
-    assert.ok(idleEmbed.fields?.[0]?.value.endsWith('\n\u200B'), 'Playback params field should end with spacer before queue');
+    const idleCheck = assertValidV2Payload(idlePanel);
+    assert.equal(idleCheck.hasSection, false, 'Idle panel should not create an empty Section');
+    assert.equal(idleCheck.hasThumbnail, false);
+    assert.ok(!idleCheck.allText.includes('\u200B'), 'V2 panel should use SeparatorBuilder instead of \\u200B hacks');
+    assert.equal(idleCheck.customIds.size, 10, 'Control panel should expose all 10 player buttons');
 
-    // Playing snapshot section spacing
-    const playingPanel = renderPlayerPanel(
+    // 2. Playing control panel WITH thumbnail -> uses Section + Thumbnail accessory
+    const playingWithThumb = renderPlayerPanel(
       {
         ...player.getSnapshot(),
         status: 'playing',
         voiceChannelId: 'vc1',
         voiceChannelName: 'Music',
-        currentTrack: makeTrack(0),
+        currentTrack: makeTrack(0, 'https://i.ytimg.com/vi/vid0/hqdefault.jpg'),
         positionSec: 45,
         durationSec: 180,
+        emptyLeaveAt: Date.now() + 60_000,
       },
       settings,
       { isControlChannel: true },
     );
-    assertUniqueCustomIds(playingPanel.components);
-    const playingEmbed = playingPanel.embeds[0].toJSON();
-    assert.ok(playingEmbed.description?.includes('\n\n'), 'Playing description blocks should be separated by a blank line');
-    assert.ok(playingEmbed.description?.endsWith('\n\u200B'), 'Playing description should end with spacer before fields');
-    assert.ok(playingEmbed.fields?.[0]?.value.endsWith('\n\u200B'), 'Playback params field should end with spacer before queue');
+    const thumbCheck = assertValidV2Payload(playingWithThumb);
+    assert.equal(thumbCheck.hasSection, true, 'Playing panel with thumbnail should render a Section');
+    assert.equal(thumbCheck.hasThumbnail, true, 'Playing panel with thumbnail should attach Thumbnail accessory');
 
-    assertUniqueCustomIds(buildEphemeralQueueManagerPayload(players, guildId, 0).components);
+    // 3. Playing control panel WITHOUT thumbnail -> avoids accessory-less Section
+    const playingNoThumb = renderPlayerPanel(
+      {
+        ...player.getSnapshot(),
+        status: 'playing',
+        voiceChannelId: 'vc1',
+        voiceChannelName: 'Music',
+        currentTrack: makeTrack(0, null),
+        positionSec: 45,
+        durationSec: 180,
+      },
+      settings,
+      { isControlChannel: false },
+    );
+    const noThumbCheck = assertValidV2Payload(playingNoThumb);
+    assert.equal(noThumbCheck.hasSection, false, 'Playing panel without thumbnail must not render Section without accessory');
 
-    // 2. Single page with items (3 tracks -> 1 page)
+    // 4. Ephemeral queue manager across empty, single-page, and multi-page queues
+    assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 0));
+    assertValidV2Payload(toEphemeralV2(buildEphemeralQueueManagerPayload(players, guildId, 0)), {
+      expectEphemeral: true,
+    });
+
     player.enqueue([makeTrack(1), makeTrack(2), makeTrack(3)]);
-    assertUniqueCustomIds(buildEphemeralQueueManagerPayload(players, guildId, 0).components);
+    assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 0, '✅ 已移除 1 首'));
 
-    // 3. Multi-page queue (60 tracks -> 3 pages)
     player.enqueue(Array.from({ length: 57 }, (_, i) => makeTrack(i + 4)));
-    assertUniqueCustomIds(buildEphemeralQueueManagerPayload(players, guildId, 0).components);
-    assertUniqueCustomIds(buildEphemeralQueueManagerPayload(players, guildId, 1).components);
-    assertUniqueCustomIds(buildEphemeralQueueManagerPayload(players, guildId, 2).components);
+    assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 0));
+    assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 1));
+    assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 2));
 
-    // 4. Playlist picker (1 page & multi-page)
+    // 5. Playlist picker (with & without headerNotice / thumbnail, multi-page)
     const store = new PlaylistPickerStore();
     const sess1 = store.create({
       guildId,
       userId: 'u1',
       userName: 'Tester',
       voiceChannelId: 'vc1',
+      headerNotice: '<@u1> 請選擇要從合輯加入的曲目（此選單將於 2 分鐘後自動清理）：',
       playlist: {
         id: 'pl1',
-        title: 'Mix',
+        title: 'Mix [Live]',
         url: 'https://www.youtube.com/watch?v=vid1&list=RD1',
         source: 'youtube',
         currentVideoId: 'vid1',
@@ -123,13 +233,60 @@ test('Discord interactive payloads never produce duplicate component custom_ids'
           author: 'Artist',
           url: `https://www.youtube.com/watch?v=vid${i}`,
           durationSec: 200,
-          thumbnail: null,
+          thumbnail: i === 0 ? 'https://i.ytimg.com/vi/vid0/hqdefault.jpg' : null,
         })),
       },
     });
-    assertUniqueCustomIds(buildPlaylistPickerPayload(sess1, 0).components);
-    assertUniqueCustomIds(buildPlaylistPickerPayload(sess1, 1).components);
-    assertUniqueCustomIds(buildPlaylistPickerPayload(sess1, 2).components);
+    const plPage0 = assertValidV2Payload(buildPlaylistPickerPayload(sess1, 0));
+    assert.ok(plPage0.allText.includes('<@u1>'), 'Control-channel headerNotice should render inside V2 container');
+    assert.equal(plPage0.hasThumbnail, true);
+    assertValidV2Payload(buildPlaylistPickerPayload(sess1, 1));
+    assertValidV2Payload(buildPlaylistPickerPayload(sess1, 2));
+
+    // 6. Slash command views & action log & notice payloads
+    assertValidV2Payload(buildQueueViewPayload(player.getSnapshot()));
+    assertValidV2Payload(
+      buildSearchPickerPayload('abc123', 'lofi beats', sess1.playlist.entries.slice(0, 10)),
+    );
+    assertValidV2Payload(
+      toEphemeralV2(
+        buildCacheStatusPayload({
+          totalBytes: 1024 * 1024 * 120,
+          maxBytes: 1024 * 1024 * 512,
+          fileCount: 12,
+          activeDownloads: 1,
+          pendingDownloads: 3,
+        }),
+      ),
+      { expectEphemeral: true },
+    );
+    assertValidV2Payload(toEphemeralV2(buildSettingsViewPayload(settings, globalSettings)), {
+      expectEphemeral: true,
+    });
+    assertValidV2Payload(
+      buildActionLogPayload({
+        id: 1,
+        guildId,
+        actorId: 'u1',
+        actorName: 'Tester',
+        source: 'discord',
+        action: '點歌加入佇列',
+        details: 'Song #1 (03:00)',
+        createdAt: Date.now(),
+      }),
+    );
+
+    const errNotice = buildV2NoticePayload('❌ 發生錯誤');
+    assertValidV2Payload(errNotice);
+    assert.equal(
+      (errNotice.components[0].toJSON() as SerializedComponent).accent_color,
+      V2_COLORS.danger,
+    );
+
+    assert.equal(
+      formatMarkdownLink('Track [Remix]', 'https://example.com/a'),
+      '[Track \\[Remix\\]](<https://example.com/a>)',
+    );
   } finally {
     players.shutdownAll();
     db.close();

@@ -3,15 +3,27 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  EmbedBuilder,
-  MessageFlags,
+  ContainerBuilder,
+  SectionBuilder,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
+  ThumbnailBuilder,
   type ButtonInteraction,
   type StringSelectMenuInteraction,
 } from 'discord.js';
 import type { PlaylistEntry, PlaylistInspection, Track } from '../../types/music.js';
 import { formatDuration, truncate } from '../../utils/format.js';
+import {
+  V2_COLORS,
+  buildV2NoticePayload,
+  createDivider,
+  createTextDisplay,
+  formatMarkdownLink,
+  isValidHttpUrl,
+  toEphemeralV2,
+  toV2Payload,
+  type V2MessagePayload,
+} from '../v2Components.js';
 
 const PAGE_SIZE = 25;
 const SESSION_TTL_MS = 10 * 60 * 1000;
@@ -23,6 +35,7 @@ export interface PlaylistPickerSession {
   userName: string;
   voiceChannelId: string;
   playlist: PlaylistInspection;
+  headerNotice?: string;
   createdAt: number;
 }
 
@@ -82,7 +95,11 @@ export function playlistEntriesToTracks(
   }));
 }
 
-export function buildPlaylistPickerPayload(session: PlaylistPickerSession, requestedPage = 0) {
+export function buildPlaylistPickerPayload(
+  session: PlaylistPickerSession,
+  requestedPage = 0,
+  options: { headerNotice?: string } = {},
+): V2MessagePayload {
   const { playlist } = session;
   const totalPages = Math.max(1, Math.ceil(playlist.entries.length / PAGE_SIZE));
   const page = Math.max(0, Math.min(totalPages - 1, requestedPage));
@@ -91,25 +108,44 @@ export function buildPlaylistPickerPayload(session: PlaylistPickerSession, reque
 
   const currentEntry =
     playlist.currentEntryIndex !== null ? playlist.entries[playlist.currentEntryIndex] : null;
+  const headerNotice = options.headerNotice ?? session.headerNotice;
 
-  const embed = new EmbedBuilder()
-    .setColor(0x8b5cf6)
-    .setTitle(`📑 偵測到合輯 / 播放清單：${truncate(playlist.title, 200)}`)
-    .setURL(playlist.url)
-    .setDescription(
-      [
-        `共解析到 **${playlist.entries.length}** 首曲目（目前第 **${page + 1} / ${totalPages}** 頁）。`,
-        currentEntry
-          ? `🔗 連結指向曲目：**#${currentEntry.index + 1} ${truncate(currentEntry.title, 70)}**`
-          : null,
-        '請從下方選單勾選要新增的曲目（支援複選），或點擊按鈕加入當前單曲 / 全部曲目。',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-    )
-    .setFooter({ text: '選單將於 10 分鐘後失效 • 新增後會自動於背景預先緩存' });
+  const container = new ContainerBuilder().setAccentColor(V2_COLORS.purple);
 
-  const components: Array<ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>> = [];
+  if (headerNotice) {
+    container
+      .addTextDisplayComponents(createTextDisplay(headerNotice))
+      .addSeparatorComponents(createDivider(true));
+  }
+
+  const bodyLines = [
+    `### 📑 偵測到合輯 / 播放清單：${formatMarkdownLink(truncate(playlist.title, 180), playlist.url)}`,
+    `共解析到 **${playlist.entries.length}** 首曲目（目前第 **${page + 1} / ${totalPages}** 頁）。`,
+    currentEntry
+      ? `🔗 連結指向曲目：**#${currentEntry.index + 1} ${truncate(currentEntry.title, 70)}**`
+      : null,
+    '請從下方選單勾選要新增的曲目（支援複選），或點擊按鈕加入當前單曲 / 全部曲目。',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const bodyText = createTextDisplay(bodyLines);
+  const previewThumb = currentEntry?.thumbnail ?? playlist.entries[0]?.thumbnail ?? null;
+
+  if (isValidHttpUrl(previewThumb)) {
+    const section = new SectionBuilder()
+      .addTextDisplayComponents(bodyText)
+      .setThumbnailAccessory(
+        new ThumbnailBuilder()
+          .setURL(previewThumb)
+          .setDescription(truncate(playlist.title, 100)),
+      );
+    container.addSectionComponents(section);
+  } else {
+    container.addTextDisplayComponents(bodyText);
+  }
+
+  container.addSeparatorComponents(createDivider(true));
 
   if (pageEntries.length > 0) {
     const select = new StringSelectMenuBuilder()
@@ -126,7 +162,9 @@ export function buildPlaylistPickerPayload(session: PlaylistPickerSession, reque
             .setValue(String(entry.index));
         }),
       );
-    components.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select));
+    container.addActionRowComponents(
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select),
+    );
   }
 
   const buttons: ButtonBuilder[] = [];
@@ -165,8 +203,13 @@ export function buildPlaylistPickerPayload(session: PlaylistPickerSession, reque
       .setStyle(ButtonStyle.Danger),
   );
 
-  components.push(new ActionRowBuilder<ButtonBuilder>().addComponents(buttons.slice(0, 5)));
-  return { embeds: [embed], components };
+  container
+    .addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(buttons.slice(0, 5)))
+    .addTextDisplayComponents(
+      createTextDisplay('-# 選單將於 10 分鐘後失效 • 新增後會自動於背景預先緩存'),
+    );
+
+  return toV2Payload(container);
 }
 
 export async function handlePlaylistPickerInteraction(
@@ -184,28 +227,26 @@ export async function handlePlaylistPickerInteraction(
   const session = store.get(sessionId);
 
   if (!session) {
-    await interaction.reply({
-      content: '⚠️ 此合輯選擇選單已過期，請重新貼上連結。',
-      flags: MessageFlags.Ephemeral,
-    });
+    await interaction.reply(
+      toEphemeralV2(
+        buildV2NoticePayload('⚠️ 此合輯選擇選單已過期，請重新貼上連結。', 'warning'),
+      ),
+    );
     return true;
   }
 
   if (interaction.user.id !== session.userId) {
-    await interaction.reply({
-      content: '⚠️ 只有發起此點歌的使用者可以操作這份合輯選單。',
-      flags: MessageFlags.Ephemeral,
-    });
+    await interaction.reply(
+      toEphemeralV2(
+        buildV2NoticePayload('⚠️ 只有發起此點歌的使用者可以操作這份合輯選單。', 'warning'),
+      ),
+    );
     return true;
   }
 
   if (action === 'cancel') {
     store.delete(session.id);
-    await interaction.update({
-      content: '❌ 已取消加入合輯。',
-      embeds: [],
-      components: [],
-    });
+    await interaction.update(buildV2NoticePayload('❌ 已取消加入合輯。', 'idle'));
     return true;
   }
 
@@ -232,10 +273,9 @@ export async function handlePlaylistPickerInteraction(
   }
 
   if (chosen.length === 0) {
-    await interaction.reply({
-      content: '⚠️ 未選取任何有效曲目。',
-      flags: MessageFlags.Ephemeral,
-    });
+    await interaction.reply(
+      toEphemeralV2(buildV2NoticePayload('⚠️ 未選取任何有效曲目。', 'warning')),
+    );
     return true;
   }
 

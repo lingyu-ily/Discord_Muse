@@ -1,15 +1,15 @@
 import { EventEmitter } from 'node:events';
-import {
-  EmbedBuilder,
-  MessageFlags,
-  type ChatInputCommandInteraction,
-  type ButtonInteraction,
-  type ModalSubmitInteraction,
-  type StringSelectMenuInteraction,
-  type Client,
-  type TextBasedChannel,
+import type {
+  ButtonInteraction,
+  ChatInputCommandInteraction,
+  Client,
+  ModalSubmitInteraction,
+  StringSelectMenuInteraction,
+  TextBasedChannel,
 } from 'discord.js';
 import type { AppDatabase } from '../db/repositories.js';
+import { buildV2NoticePayload, toEphemeralV2 } from '../discord/v2Components.js';
+import { buildActionLogPayload } from '../discord/views.js';
 import type { ActionLogEntry, ActionSource } from '../types/music.js';
 
 export type ReplyableInteraction =
@@ -17,12 +17,6 @@ export type ReplyableInteraction =
   | ButtonInteraction
   | ModalSubmitInteraction
   | StringSelectMenuInteraction;
-
-const SOURCE_BADGES: Record<ActionSource, { label: string; color: number }> = {
-  discord: { label: 'Discord', color: 0x5865f2 },
-  web: { label: '網頁後台', color: 0x10b981 },
-  system: { label: '系統', color: 0xf59e0b },
-};
 
 export class ActionLogService extends EventEmitter {
   private discordClient: Client | null = null;
@@ -70,14 +64,8 @@ export class ActionLogService extends EventEmitter {
       const channel = await this.discordClient.channels.fetch(channelId);
       if (!channel || !channel.isTextBased() || !('send' in channel)) return;
 
-      const badge = SOURCE_BADGES[entry.source];
-      const embed = new EmbedBuilder()
-        .setColor(badge.color)
-        .setAuthor({ name: `[${badge.label}] ${entry.actorName}` })
-        .setDescription(`**${entry.action}**\n${entry.details}`)
-        .setTimestamp(entry.createdAt);
-
-      await (channel as TextBasedChannel & { send: Function }).send({ embeds: [embed] });
+      const payload = buildActionLogPayload(entry);
+      await (channel as TextBasedChannel & { send: Function }).send(payload);
     } catch (err) {
       console.warn(`[ActionLogService] 無法傳送紀錄至頻道 ${channelId}:`, (err as Error).message);
     }
@@ -95,6 +83,8 @@ export class ActionLogService extends EventEmitter {
   ): Promise<void> {
     const settings = this.db.getGuildSettings(guildId);
     const mode = options.forceEphemeral ? 'ephemeral' : settings.actionReplyMode;
+    const v2 = buildV2NoticePayload(message);
+    const ephemeralV2 = toEphemeralV2(v2);
 
     try {
       if (mode === 'silent') {
@@ -102,7 +92,7 @@ export class ActionLogService extends EventEmitter {
           if ('deferUpdate' in interaction && typeof interaction.deferUpdate === 'function') {
             await interaction.deferUpdate();
           } else {
-            await interaction.reply({ content: message, flags: MessageFlags.Ephemeral });
+            await interaction.reply(ephemeralV2);
           }
         } else if (interaction.deferred) {
           await interaction.deleteReply().catch(() => undefined);
@@ -111,12 +101,10 @@ export class ActionLogService extends EventEmitter {
       }
 
       const isEphemeral = mode === 'ephemeral';
-      const payload = isEphemeral
-        ? { content: message, flags: MessageFlags.Ephemeral as const }
-        : { content: message };
+      const payload = isEphemeral ? ephemeralV2 : v2;
 
       if (interaction.deferred) {
-        const msg = await interaction.editReply({ content: message });
+        const msg = await interaction.editReply(v2);
         if (mode === 'channel_autodelete' && !isEphemeral) {
           setTimeout(() => {
             msg.delete().catch(() => undefined);
