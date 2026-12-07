@@ -147,12 +147,12 @@ export function buildPlaylistPickerPayload(session: PlaylistPickerSession, reque
   if (totalPages > 1) {
     buttons.push(
       new ButtonBuilder()
-        .setCustomId(`plpick:page:${session.id}:${Math.max(0, page - 1)}`)
+        .setCustomId(`plpick:prev:${session.id}:${Math.max(0, page - 1)}`)
         .setLabel('◀️')
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(page <= 0),
       new ButtonBuilder()
-        .setCustomId(`plpick:page:${session.id}:${Math.min(totalPages - 1, page + 1)}`)
+        .setCustomId(`plpick:next:${session.id}:${Math.min(totalPages - 1, page + 1)}`)
         .setLabel('▶️')
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(page >= totalPages - 1),
@@ -209,7 +209,7 @@ export async function handlePlaylistPickerInteraction(
     return true;
   }
 
-  if (action === 'page' && interaction.isButton()) {
+  if ((action === 'prev' || action === 'next' || action === 'page') && interaction.isButton()) {
     const nextPage = Math.max(0, Number.parseInt(pageStr ?? '0', 10) || 0);
     await interaction.update(buildPlaylistPickerPayload(session, nextPage));
     return true;

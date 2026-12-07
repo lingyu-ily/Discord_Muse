@@ -74,7 +74,7 @@ export function buildEphemeralQueueManagerPayload(
 
   const navRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
-      .setCustomId(`qmgr:page:${Math.max(0, page - 1)}`)
+      .setCustomId(`qmgr:prev:${Math.max(0, page - 1)}`)
       .setLabel('◀️ 上一頁')
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(page <= 0),
@@ -83,7 +83,7 @@ export function buildEphemeralQueueManagerPayload(
       .setLabel('🔄 重新整理')
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
-      .setCustomId(`qmgr:page:${Math.min(totalPages - 1, page + 1)}`)
+      .setCustomId(`qmgr:next:${Math.min(totalPages - 1, page + 1)}`)
       .setLabel('下一頁 ▶️')
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(page >= totalPages - 1),
@@ -151,7 +151,7 @@ export async function handleQueueManagerInteraction(
   }
 
   if (interaction.isButton()) {
-    if (action === 'page' || action === 'refresh') {
+    if (action === 'prev' || action === 'next' || action === 'page' || action === 'refresh') {
       const payload = buildEphemeralQueueManagerPayload(players, interaction.guildId, page);
       await interaction.update(payload);
       return true;
