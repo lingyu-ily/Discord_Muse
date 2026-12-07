@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Save, Send, SlidersHorizontal, Tv, Volume2, Clock, Radio } from 'lucide-react';
+import { ListMusic, Save, Send, SlidersHorizontal, Tv, Volume2, Clock, Radio } from 'lucide-react';
 import { apiRequest } from '../api';
-import type { ActionReplyMode, ActionSource, GuildSettings, GuildSummary } from '../types';
+import type {
+  ActionReplyMode,
+  ActionSource,
+  DefaultPlaylistMode,
+  GuildSettings,
+  GuildSummary,
+} from '../types';
 
 interface GuildSettingsPageProps {
   guild: GuildSummary;
@@ -57,6 +63,9 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           normalizeTargetLufs: settings.normalizeTargetLufs,
           maxQueueSize: settings.maxQueueSize,
           djRoleId: settings.djRoleId,
+          defaultPlaylistEnabled: settings.defaultPlaylistEnabled,
+          defaultPlaylistMode: settings.defaultPlaylistMode,
+          defaultPlaylistInterruptOnRequest: settings.defaultPlaylistInterruptOnRequest,
         }),
       });
       setSettings(updated);
@@ -424,6 +433,53 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           </div>
         </section>
       </div>
+
+      {/* Default Playlist Settings */}
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex items-center gap-2 text-violet-400 font-semibold">
+          <ListMusic className="h-5 w-5" />
+          預設播放清單自動播放設定
+        </div>
+        <div className="grid md:grid-cols-3 gap-4">
+          <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3 cursor-pointer">
+            <div className="pr-2">
+              <div className="text-sm font-medium text-white">無歌曲時自動播放</div>
+              <div className="text-xs text-slate-400">待播佇列為空時自動接播預設清單</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.defaultPlaylistEnabled}
+              onChange={(e) => update('defaultPlaylistEnabled', e.target.checked)}
+              className="h-5 w-5 accent-violet-500 cursor-pointer"
+            />
+          </label>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3">
+            <label className="block text-xs text-slate-400 mb-1.5">播放順序</label>
+            <select
+              value={settings.defaultPlaylistMode}
+              onChange={(e) => update('defaultPlaylistMode', e.target.value as DefaultPlaylistMode)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-sm text-white"
+            >
+              <option value="shuffle">隨機播放（不重複一輪）</option>
+              <option value="sequential">依序循環播放</option>
+            </select>
+          </div>
+
+          <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3 cursor-pointer">
+            <div className="pr-2">
+              <div className="text-sm font-medium text-white">新點歌立即插播</div>
+              <div className="text-xs text-slate-400">有人點歌時立即中斷預設清單曲目</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.defaultPlaylistInterruptOnRequest}
+              onChange={(e) => update('defaultPlaylistInterruptOnRequest', e.target.checked)}
+              className="h-5 w-5 accent-violet-500 cursor-pointer"
+            />
+          </label>
+        </div>
+      </section>
     </div>
   );
 };

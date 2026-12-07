@@ -61,7 +61,7 @@ export function renderPlayerPanel(
         : `\`${formatDuration(snap.positionSec)}\` • 直播 / 未知長度`;
 
     const headerLines = [
-      `-# ${statusLabel} • ${snap.voiceChannelName ?? '未連線語音頻道'}`,
+      `-# ${statusLabel}${snap.playingDefaultPlaylist ? ' • 📻 預設播放清單' : ''} • ${snap.voiceChannelName ?? '未連線語音頻道'}`,
       `### ${formatMarkdownLink(truncate(track.title, 200), track.url)}`,
       `**作者**：${truncate(track.author, 80)}　｜　**點歌者**：${truncate(track.requesterName, 40)}`,
       timeText,
@@ -117,13 +117,20 @@ export function renderPlayerPanel(
           ? `\n*...還有 ${snap.queue.length - 5} 首，點擊「管理佇列」檢視或移除*`
           : '');
 
+  const defaultSummary =
+    snap.defaultPlaylistEnabled && snap.defaultPlaylistCount > 0
+      ? `開啟（${snap.defaultPlaylistCount} 首 • ${snap.defaultPlaylistMode === 'sequential' ? '依序' : '隨機'}${snap.defaultPlaylistSuppressed ? ' • 已手動停止' : ''}）`
+      : snap.defaultPlaylistEnabled
+        ? '開啟（尚未加入曲目）'
+        : `關閉（${snap.defaultPlaylistCount} 首）`;
+
   container
     .addSeparatorComponents(createDivider(true))
     .addTextDisplayComponents(
       createTextDisplay(
         [
           '**🎛️ 播放參數**',
-          `音量：**${snap.volume}%**　｜　循環：**${LOOP_LABELS[snap.loopMode]}**`,
+          `音量：**${snap.volume}%**　｜　循環：**${LOOP_LABELS[snap.loopMode]}**　｜　預設清單：**${defaultSummary}**`,
         ].join('\n'),
       ),
     )
@@ -131,6 +138,11 @@ export function renderPlayerPanel(
     .addTextDisplayComponents(
       createTextDisplay(`**📜 待播佇列 (${snap.queue.length} 首)**\n${queueContent}`),
     );
+
+  const canStartDefault =
+    Boolean(snap.voiceChannelId) &&
+    snap.defaultPlaylistEnabled &&
+    snap.defaultPlaylistCount > 0;
 
   const row1 = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
@@ -144,7 +156,7 @@ export function renderPlayerPanel(
       .setEmoji(isPlaying ? '⏸️' : '▶️')
       .setLabel(isPlaying ? '暫停' : isPaused ? '繼續' : '播放')
       .setStyle(isPlaying ? ButtonStyle.Primary : ButtonStyle.Success)
-      .setDisabled(!track && snap.queue.length === 0),
+      .setDisabled(!track && snap.queue.length === 0 && !canStartDefault),
     new ButtonBuilder()
       .setCustomId('player:skip')
       .setEmoji('⏭️')

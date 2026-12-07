@@ -1,4 +1,5 @@
 export type LoopMode = 'off' | 'track' | 'queue';
+export type DefaultPlaylistMode = 'shuffle' | 'sequential';
 export type CacheState = 'idle' | 'queued' | 'downloading' | 'cached' | 'failed';
 export type ActionReplyMode = 'ephemeral' | 'channel' | 'channel_autodelete' | 'silent';
 export type ActionSource = 'discord' | 'web' | 'system';
@@ -18,6 +19,25 @@ export interface Track {
   addedAt: number;
   cacheState: CacheState;
   cacheProgress: number;
+  isDefaultPlaylist?: boolean;
+}
+
+export interface DefaultPlaylistTrack {
+  id: string;
+  guildId: string;
+  position: number;
+  trackKey: string;
+  title: string;
+  author: string;
+  url: string;
+  durationSec: number;
+  thumbnail: string | null;
+  source: string;
+  addedById: string;
+  addedByName: string;
+  addedAt: number;
+  cacheState?: CacheState;
+  cacheProgress?: number;
 }
 
 export interface PlaylistEntry {
@@ -73,6 +93,11 @@ export interface GuildPlayerSnapshot {
   loopMode: LoopMode;
   queue: Track[];
   historyCount: number;
+  playingDefaultPlaylist: boolean;
+  defaultPlaylistEnabled: boolean;
+  defaultPlaylistMode: DefaultPlaylistMode;
+  defaultPlaylistCount: number;
+  defaultPlaylistSuppressed: boolean;
   updatedAt: number;
 }
 
@@ -96,6 +121,9 @@ export interface GuildSettings {
   normalizeTargetLufs: number;
   maxQueueSize: number;
   djRoleId: string | null;
+  defaultPlaylistEnabled: boolean;
+  defaultPlaylistMode: DefaultPlaylistMode;
+  defaultPlaylistInterruptOnRequest: boolean;
 }
 
 export interface GlobalSettings {

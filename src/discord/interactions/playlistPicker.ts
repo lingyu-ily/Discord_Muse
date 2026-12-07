@@ -36,6 +36,7 @@ export interface PlaylistPickerSession {
   voiceChannelId: string;
   playlist: PlaylistInspection;
   headerNotice?: string;
+  target?: 'queue' | 'default_playlist';
   createdAt: number;
 }
 
@@ -147,10 +148,12 @@ export function buildPlaylistPickerPayload(
 
   container.addSeparatorComponents(createDivider(true));
 
+  const targetLabel = session.target === 'default_playlist' ? '預設播放清單' : '佇列';
+
   if (pageEntries.length > 0) {
     const select = new StringSelectMenuBuilder()
       .setCustomId(`plpick:select:${session.id}:${page}`)
-      .setPlaceholder('選擇要加入佇列的合輯曲目（可複選）...')
+      .setPlaceholder(`選擇要加入${targetLabel}的合輯曲目（可複選）...`)
       .setMinValues(1)
       .setMaxValues(pageEntries.length)
       .addOptions(

@@ -26,6 +26,7 @@ import {
 import {
   buildActionLogPayload,
   buildCacheStatusPayload,
+  buildDefaultPlaylistViewPayload,
   buildQueueViewPayload,
   buildSearchPickerPayload,
   buildSettingsViewPayload,
@@ -270,6 +271,57 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
       settingsCheck.allText.includes('移除播放控制面板反應：開啟'),
       'Settings view should include controlPanelRemoveReactions status',
     );
+    assert.ok(
+      settingsCheck.allText.includes('預設播放清單設定'),
+      'Settings view should include default playlist settings section',
+    );
+
+    const defaultViewCheck = assertValidV2Payload(
+      toEphemeralV2(
+        buildDefaultPlaylistViewPayload(
+          [
+            {
+              id: 'dp-1',
+              guildId,
+              position: 0,
+              trackKey: 'yt_dp1',
+              title: 'Default Radio Track',
+              author: 'Lofi Girl',
+              url: 'https://www.youtube.com/watch?v=dp1',
+              durationSec: 240,
+              thumbnail: null,
+              source: 'youtube',
+              addedById: 'u1',
+              addedByName: 'Tester',
+              addedAt: Date.now(),
+              cacheState: 'cached',
+              cacheProgress: 100,
+            },
+          ],
+          settings,
+          1,
+        ),
+      ),
+      { expectEphemeral: true },
+    );
+    assert.ok(defaultViewCheck.allText.includes('Default Radio Track'));
+
+    const playingDefaultPanel = renderPlayerPanel(
+      {
+        ...player.getSnapshot(),
+        status: 'playing',
+        voiceChannelId: 'vc1',
+        voiceChannelName: 'Music',
+        currentTrack: { ...makeTrack(0, null), isDefaultPlaylist: true, requesterName: '預設播放清單' },
+        playingDefaultPlaylist: true,
+        defaultPlaylistEnabled: true,
+        defaultPlaylistCount: 3,
+      },
+      settings,
+      { isControlChannel: true },
+    );
+    const playingDefaultCheck = assertValidV2Payload(playingDefaultPanel);
+    assert.ok(playingDefaultCheck.allText.includes('📻 預設播放清單'));
     assertValidV2Payload(
       buildActionLogPayload({
         id: 1,

@@ -39,8 +39,30 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       normalize_volume INTEGER NOT NULL DEFAULT 1,
       normalize_target_lufs REAL NOT NULL DEFAULT -14,
       max_queue_size INTEGER NOT NULL DEFAULT 500,
-      dj_role_id TEXT
+      dj_role_id TEXT,
+      default_playlist_enabled INTEGER NOT NULL DEFAULT 1,
+      default_playlist_mode TEXT NOT NULL DEFAULT 'shuffle',
+      default_playlist_interrupt INTEGER NOT NULL DEFAULT 1
     );
+
+    CREATE TABLE IF NOT EXISTS guild_default_playlist_tracks (
+      id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      position INTEGER NOT NULL,
+      track_key TEXT NOT NULL,
+      title TEXT NOT NULL,
+      author TEXT NOT NULL,
+      url TEXT NOT NULL,
+      duration_sec INTEGER NOT NULL DEFAULT 0,
+      thumbnail TEXT,
+      source TEXT NOT NULL DEFAULT 'youtube',
+      added_by_id TEXT NOT NULL DEFAULT 'system',
+      added_by_name TEXT NOT NULL DEFAULT 'System',
+      added_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_default_playlist_guild_pos
+      ON guild_default_playlist_tracks(guild_id, position ASC);
 
     CREATE TABLE IF NOT EXISTS cache_entries (
       track_key TEXT PRIMARY KEY,
@@ -87,6 +109,21 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
   if (!guildCols.some((c) => c.name === 'control_panel_remove_reactions')) {
     db.exec(
       'ALTER TABLE guild_settings ADD COLUMN control_panel_remove_reactions INTEGER NOT NULL DEFAULT 1',
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'default_playlist_enabled')) {
+    db.exec(
+      'ALTER TABLE guild_settings ADD COLUMN default_playlist_enabled INTEGER NOT NULL DEFAULT 1',
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'default_playlist_mode')) {
+    db.exec(
+      "ALTER TABLE guild_settings ADD COLUMN default_playlist_mode TEXT NOT NULL DEFAULT 'shuffle'",
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'default_playlist_interrupt')) {
+    db.exec(
+      'ALTER TABLE guild_settings ADD COLUMN default_playlist_interrupt INTEGER NOT NULL DEFAULT 1',
     );
   }
 

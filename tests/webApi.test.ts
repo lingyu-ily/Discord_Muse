@@ -92,6 +92,9 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
         actionReplyMode: 'channel_autodelete',
         voiceStatusEnabled: true,
         controlPanelRemoveReactions: false,
+        defaultPlaylistEnabled: true,
+        defaultPlaylistMode: 'sequential',
+        defaultPlaylistInterruptOnRequest: false,
       }),
     });
     assert.equal(putGuild.status, 200);
@@ -101,6 +104,9 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
     assert.equal(guildSettings.emptyChannelTimeoutSec, 90);
     assert.equal(guildSettings.actionReplyMode, 'channel_autodelete');
     assert.equal(guildSettings.controlPanelRemoveReactions, false);
+    assert.equal(guildSettings.defaultPlaylistEnabled, true);
+    assert.equal(guildSettings.defaultPlaylistMode, 'sequential');
+    assert.equal(guildSettings.defaultPlaylistInterruptOnRequest, false);
 
     // 6. Bearer token also authorizes global RPC settings update
     const putGlobal = await fetch(`${baseUrl}/api/global/settings`, {
@@ -119,13 +125,85 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
     assert.equal(globalData.rpcPresenceEnabled, false);
     assert.equal(globalData.cacheMaxSizeMb, 4096);
 
-    // 7. Action log was automatically recorded for the guild settings update
+    // 7. Default playlist REST endpoints (add, get, move, remove, clear)
+    const addDef = await fetch(`${baseUrl}/api/guilds/guild-1/default-playlist/tracks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer test-bearer-token-123456',
+      },
+      body: JSON.stringify({
+        tracks: [
+          {
+            trackKey: 'yt_api_1',
+            title: 'API Default 1',
+            author: 'Author 1',
+            url: 'https://www.youtube.com/watch?v=api1',
+            durationSec: 120,
+          },
+          {
+            trackKey: 'yt_api_2',
+            title: 'API Default 2',
+            author: 'Author 2',
+            url: 'https://www.youtube.com/watch?v=api2',
+            durationSec: 180,
+          },
+        ],
+      }),
+    });
+    assert.equal(addDef.status, 200);
+    const addDefBody = (await addDef.json()) as {
+      addedCount: number;
+      tracks: Array<{ id: string; trackKey: string }>;
+    };
+    assert.equal(addDefBody.addedCount, 2);
+    assert.equal(addDefBody.tracks.length, 2);
+
+    const moveDef = await fetch(`${baseUrl}/api/guilds/guild-1/default-playlist/move`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer test-bearer-token-123456',
+      },
+      body: JSON.stringify({ from: 1, to: 0 }),
+    });
+    assert.equal(moveDef.status, 200);
+    const moveDefBody = (await moveDef.json()) as { tracks: Array<{ trackKey: string; id: string }> };
+    assert.deepEqual(
+      moveDefBody.tracks.map((t) => t.trackKey),
+      ['yt_api_2', 'yt_api_1'],
+    );
+
+    const removeDef = await fetch(`${baseUrl}/api/guilds/guild-1/default-playlist/remove`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer test-bearer-token-123456',
+      },
+      body: JSON.stringify({ ids: [moveDefBody.tracks[0].id] }),
+    });
+    assert.equal(removeDef.status, 200);
+    const removeDefBody = (await removeDef.json()) as { removedCount: number; tracks: unknown[] };
+    assert.equal(removeDefBody.removedCount, 1);
+    assert.equal(removeDefBody.tracks.length, 1);
+
+    const clearDef = await fetch(`${baseUrl}/api/guilds/guild-1/default-playlist/clear`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test-bearer-token-123456' },
+    });
+    assert.equal(clearDef.status, 200);
+    const clearDefBody = (await clearDef.json()) as { removedCount: number; tracks: unknown[] };
+    assert.equal(clearDefBody.removedCount, 1);
+    assert.equal(clearDefBody.tracks.length, 0);
+
+    // 8. Action log was automatically recorded for the guild settings update
     const logsRes = await fetch(`${baseUrl}/api/guilds/guild-1/logs`, {
       headers: { Authorization: 'Bearer test-bearer-token-123456' },
     });
     assert.equal(logsRes.status, 200);
     const logsBody = (await logsRes.json()) as { logs: Array<{ action: string }> };
     assert.ok(logsBody.logs.some((l) => l.action === '更新伺服器設定'));
+    assert.ok(logsBody.logs.some((l) => l.action === '新增預設播放清單曲目'));
   } finally {
     players.shutdownAll();
     await web.stop();

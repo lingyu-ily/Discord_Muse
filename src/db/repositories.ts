@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { openSqliteDatabase } from './database.js';
 import type {
@@ -5,6 +6,8 @@ import type {
   ActionReplyMode,
   ActionSource,
   CacheEntry,
+  DefaultPlaylistMode,
+  DefaultPlaylistTrack,
   GlobalSettings,
   GuildSettings,
   LoopMode,
@@ -12,6 +15,19 @@ import type {
   RpcActivityType,
   Track,
 } from '../types/music.js';
+
+export interface NewDefaultPlaylistTrackInput {
+  trackKey: string;
+  title: string;
+  author: string;
+  url: string;
+  durationSec: number;
+  thumbnail: string | null;
+  source: string;
+  addedById: string;
+  addedByName: string;
+  addedAt?: number;
+}
 
 export interface DatabaseDefaults {
   cacheMaxSizeMb?: number;
@@ -151,12 +167,24 @@ export class AppDatabase {
       normalizeTargetLufs: Number(row.normalize_target_lufs ?? -14),
       maxQueueSize: Number(row.max_queue_size ?? 500),
       djRoleId: row.dj_role_id ? String(row.dj_role_id) : null,
+      defaultPlaylistEnabled:
+        row.default_playlist_enabled === undefined
+          ? true
+          : Boolean(row.default_playlist_enabled),
+      defaultPlaylistMode:
+        row.default_playlist_mode === 'sequential' ? 'sequential' : 'shuffle',
+      defaultPlaylistInterruptOnRequest:
+        row.default_playlist_interrupt === undefined
+          ? true
+          : Boolean(row.default_playlist_interrupt),
     };
   }
 
   updateGuildSettings(guildId: string, patch: Partial<Omit<GuildSettings, 'guildId'>>): GuildSettings {
     const cur = this.getGuildSettings(guildId);
     const next: GuildSettings = { ...cur, ...patch, guildId };
+    const safeDefaultMode: DefaultPlaylistMode =
+      next.defaultPlaylistMode === 'sequential' ? 'sequential' : 'shuffle';
     this.db
       .prepare(
         `UPDATE guild_settings SET
@@ -177,7 +205,10 @@ export class AppDatabase {
           normalize_volume = ?,
           normalize_target_lufs = ?,
           max_queue_size = ?,
-          dj_role_id = ?
+          dj_role_id = ?,
+          default_playlist_enabled = ?,
+          default_playlist_mode = ?,
+          default_playlist_interrupt = ?
         WHERE guild_id = ?`,
       )
       .run(
@@ -199,6 +230,9 @@ export class AppDatabase {
         Math.max(-24, Math.min(-5, Number(next.normalizeTargetLufs))),
         Math.max(10, Math.min(2000, Math.round(next.maxQueueSize))),
         next.djRoleId,
+        next.defaultPlaylistEnabled ? 1 : 0,
+        safeDefaultMode,
+        next.defaultPlaylistInterruptOnRequest ? 1 : 0,
         guildId,
       );
     return this.getGuildSettings(guildId);
@@ -428,5 +462,205 @@ export class AppDatabase {
     } catch {
       return null;
     }
+  }
+
+  // ==================== Default Playlist Tracks ====================
+
+  private mapDefaultPlaylistRow(row: Record<string, unknown>): DefaultPlaylistTrack {
+    return {
+      id: String(row.id),
+      guildId: String(row.guild_id),
+      position: Number(row.position ?? 0),
+      trackKey: String(row.track_key),
+      title: String(row.title),
+      author: String(row.author),
+      url: String(row.url),
+      durationSec: Number(row.duration_sec ?? 0),
+      thumbnail: row.thumbnail ? String(row.thumbnail) : null,
+      source: String(row.source ?? 'youtube'),
+      addedById: String(row.added_by_id ?? 'system'),
+      addedByName: String(row.added_by_name ?? 'System'),
+      addedAt: Number(row.added_at ?? Date.now()),
+    };
+  }
+
+  private reindexDefaultPlaylistPositions(guildId: string): void {
+    const rows = this.db
+      .prepare('SELECT id FROM guild_default_playlist_tracks WHERE guild_id = ? ORDER BY position ASC, added_at ASC')
+      .all(guildId) as Array<{ id: string }>;
+    const updateStmt = this.db.prepare(
+      'UPDATE guild_default_playlist_tracks SET position = ? WHERE id = ? AND guild_id = ?',
+    );
+    rows.forEach((r, idx) => {
+      updateStmt.run(idx, r.id, guildId);
+    });
+  }
+
+  listDefaultPlaylistTracks(guildId: string): DefaultPlaylistTrack[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM guild_default_playlist_tracks WHERE guild_id = ? ORDER BY position ASC, added_at ASC',
+      )
+      .all(guildId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapDefaultPlaylistRow(r));
+  }
+
+  countDefaultPlaylistTracks(guildId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM guild_default_playlist_tracks WHERE guild_id = ?')
+      .get(guildId) as Record<string, unknown>;
+    return Number(row?.cnt ?? 0);
+  }
+
+  addDefaultPlaylistTracks(
+    guildId: string,
+    items: NewDefaultPlaylistTrackInput[],
+    maxItems = 500,
+  ): {
+    added: DefaultPlaylistTrack[];
+    skippedDuplicates: number;
+    rejectedLimit: number;
+  } {
+    const existing = this.listDefaultPlaylistTracks(guildId);
+    const existingKeys = new Set(existing.map((t) => t.trackKey));
+    let nextPos = existing.length;
+    const added: DefaultPlaylistTrack[] = [];
+    let skippedDuplicates = 0;
+    let rejectedLimit = 0;
+
+    const insertStmt = this.db.prepare(
+      `INSERT INTO guild_default_playlist_tracks (
+        id, guild_id, position, track_key, title, author, url,
+        duration_sec, thumbnail, source, added_by_id, added_by_name, added_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    this.db.exec('BEGIN');
+    try {
+      for (const item of items) {
+        if (existingKeys.has(item.trackKey)) {
+          skippedDuplicates++;
+          continue;
+        }
+        if (nextPos >= maxItems) {
+          rejectedLimit++;
+          continue;
+        }
+        const id = crypto.randomUUID();
+        const addedAt = item.addedAt ?? Date.now();
+        insertStmt.run(
+          id,
+          guildId,
+          nextPos,
+          item.trackKey,
+          item.title,
+          item.author,
+          item.url,
+          Math.max(0, Math.floor(item.durationSec)),
+          item.thumbnail,
+          item.source || 'youtube',
+          item.addedById,
+          item.addedByName,
+          addedAt,
+        );
+        existingKeys.add(item.trackKey);
+        added.push({
+          id,
+          guildId,
+          position: nextPos,
+          trackKey: item.trackKey,
+          title: item.title,
+          author: item.author,
+          url: item.url,
+          durationSec: Math.max(0, Math.floor(item.durationSec)),
+          thumbnail: item.thumbnail,
+          source: item.source || 'youtube',
+          addedById: item.addedById,
+          addedByName: item.addedByName,
+          addedAt,
+        });
+        nextPos++;
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return { added, skippedDuplicates, rejectedLimit };
+  }
+
+  removeDefaultPlaylistTracks(guildId: string, ids: string[]): DefaultPlaylistTrack[] {
+    if (ids.length === 0) return [];
+    const existing = this.listDefaultPlaylistTracks(guildId);
+    const idSet = new Set(ids);
+    const removed = existing.filter((t) => idSet.has(t.id));
+    if (removed.length === 0) return [];
+
+    const delStmt = this.db.prepare(
+      'DELETE FROM guild_default_playlist_tracks WHERE guild_id = ? AND id = ?',
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const item of removed) {
+        delStmt.run(guildId, item.id);
+      }
+      this.reindexDefaultPlaylistPositions(guildId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return removed;
+  }
+
+  removeDefaultPlaylistTrackByIndex(guildId: string, index: number): DefaultPlaylistTrack | null {
+    if (!Number.isInteger(index) || index < 0) return null;
+    const list = this.listDefaultPlaylistTracks(guildId);
+    const target = list[index];
+    if (!target) return null;
+    const removed = this.removeDefaultPlaylistTracks(guildId, [target.id]);
+    return removed[0] ?? null;
+  }
+
+  moveDefaultPlaylistTrack(guildId: string, fromIndex: number, toIndex: number): boolean {
+    const list = this.listDefaultPlaylistTracks(guildId);
+    if (
+      !Number.isInteger(fromIndex) ||
+      !Number.isInteger(toIndex) ||
+      fromIndex < 0 ||
+      fromIndex >= list.length ||
+      toIndex < 0 ||
+      toIndex >= list.length ||
+      fromIndex === toIndex
+    ) {
+      return false;
+    }
+
+    const reordered = [...list];
+    const [moved] = reordered.splice(fromIndex, 1);
+    reordered.splice(toIndex, 0, moved);
+
+    const updateStmt = this.db.prepare(
+      'UPDATE guild_default_playlist_tracks SET position = ? WHERE id = ? AND guild_id = ?',
+    );
+    this.db.exec('BEGIN');
+    try {
+      reordered.forEach((item, idx) => {
+        updateStmt.run(idx, item.id, guildId);
+      });
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return true;
+  }
+
+  clearDefaultPlaylist(guildId: string): number {
+    const count = this.countDefaultPlaylistTracks(guildId);
+    if (count === 0) return 0;
+    this.db.prepare('DELETE FROM guild_default_playlist_tracks WHERE guild_id = ?').run(guildId);
+    return count;
   }
 }

@@ -30,7 +30,12 @@ import type { YtDlpService } from '../audio/ytdlp.js';
 import type { AppConfig } from '../config.js';
 import type { AppDatabase } from '../db/repositories.js';
 import type { ActionLogService } from '../services/actionLogService.js';
-import type { ActionReplyMode, LoopMode, PlaylistEntry } from '../types/music.js';
+import type {
+  ActionReplyMode,
+  DefaultPlaylistMode,
+  LoopMode,
+  PlaylistEntry,
+} from '../types/music.js';
 import { formatBytes, formatDuration, parseTimeToSeconds, truncate } from '../utils/format.js';
 import { registerSlashCommands } from './deployCommands.js';
 import {
@@ -50,6 +55,7 @@ import type { PresenceManager } from './presenceManager.js';
 import { buildV2NoticePayload, toEphemeralV2 } from './v2Components.js';
 import {
   buildCacheStatusPayload,
+  buildDefaultPlaylistViewPayload,
   buildQueueViewPayload,
   buildSearchPickerPayload,
   buildSettingsViewPayload,
@@ -196,6 +202,20 @@ export class DiscordBot {
         details: `跳過「${track.title}」：${error}`,
       });
     });
+
+    this.players.on(
+      'defaultPlaylistErrorLimit',
+      ({ guildId, errorCount }: { guildId: string; errorCount: number }) => {
+        void this.actionLogs.log({
+          guildId,
+          actorId: 'system',
+          actorName: 'Discord Muse',
+          source: 'system',
+          action: '預設播放清單自動暫停',
+          details: `連續 ${errorCount} 首預設清單曲目無法播放，已自動停止補播以避免無限重試。`,
+        });
+      },
+    );
   }
 
   private registerEventHandlers(): void {
@@ -581,6 +601,56 @@ export class DiscordBot {
     interaction: ButtonInteraction | StringSelectMenuInteraction,
   ): Promise<void> {
     const player = this.players.getOrCreate(session.guildId);
+
+    if (session.target === 'default_playlist') {
+      const now = Date.now();
+      const { added, skippedDuplicates, rejectedLimit } = this.db.addDefaultPlaylistTracks(
+        session.guildId,
+        entries.map((e) => ({
+          trackKey: e.trackKey,
+          title: e.title,
+          author: e.author,
+          url: e.url,
+          durationSec: e.durationSec,
+          thumbnail: e.thumbnail,
+          source: session.playlist.source,
+          addedById: session.userId,
+          addedByName: session.userName,
+          addedAt: now,
+        })),
+      );
+
+      player.onDefaultPlaylistChanged();
+      this.panelManager.scheduleRefresh(session.guildId, 200);
+
+      const extras: string[] = [];
+      if (skippedDuplicates > 0) extras.push(`略過 ${skippedDuplicates} 首重複`);
+      if (rejectedLimit > 0) extras.push(`超出上限略過 ${rejectedLimit} 首`);
+      const extraText = extras.length > 0 ? `（${extras.join('，')}）` : '';
+
+      const summary =
+        added.length === 1
+          ? `已從「${truncate(session.playlist.title, 40)}」將「${truncate(added[0].title, 50)}」加入預設播放清單${extraText}`
+          : `已從「${truncate(session.playlist.title, 40)}」加入 ${added.length} 首曲目至預設播放清單${extraText}`;
+
+      await this.actionLogs.log({
+        guildId: session.guildId,
+        actorId: session.userId,
+        actorName: session.userName,
+        source: 'discord',
+        action: '從合輯匯入預設播放清單',
+        details: summary,
+      });
+
+      await interaction.update(
+        buildV2NoticePayload(
+          added.length > 0 ? `✅ ${summary}` : `⚠️ 未新增任何新曲目${extraText}`,
+          added.length > 0 ? 'success' : 'warning',
+        ),
+      );
+      return;
+    }
+
     if (!player.getVoiceChannelId() && session.voiceChannelId) {
       await this.joinVoiceChannelById(session.guildId, session.voiceChannelId);
     }
@@ -1115,6 +1185,11 @@ export class DiscordBot {
         return;
       }
 
+      case 'default-playlist': {
+        await this.handleDefaultPlaylistCommand(interaction, guildId, member, actorName);
+        return;
+      }
+
       case 'cache': {
         const act = interaction.options.getString('action', true);
         if (act === 'status') {
@@ -1173,6 +1248,244 @@ export class DiscordBot {
         await this.handleSettingsCommand(interaction, guildId, actorName);
         return;
       }
+    }
+  }
+
+  private async handleDefaultPlaylistCommand(
+    interaction: ChatInputCommandInteraction,
+    guildId: string,
+    member: GuildMember,
+    actorName: string,
+  ): Promise<void> {
+    const sub = interaction.options.getSubcommand();
+    const player = this.players.getOrCreate(guildId);
+
+    if (sub === 'view') {
+      const page = interaction.options.getInteger('page') ?? 1;
+      const settings = this.db.getGuildSettings(guildId);
+      const tracks = this.db.listDefaultPlaylistTracks(guildId).map((t) => {
+        const st = this.cache.getTrackCacheStatus(t.trackKey);
+        return { ...t, cacheState: st.state, cacheProgress: st.progress };
+      });
+      await interaction.reply(
+        toEphemeralV2(buildDefaultPlaylistViewPayload(tracks, settings, page)),
+      );
+      return;
+    }
+
+    const permErr = this.checkControlPermission(member, guildId);
+    if (permErr) {
+      await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+      return;
+    }
+
+    if (sub === 'add') {
+      const query = interaction.options.getString('query', true).trim();
+      const importAll = interaction.options.getBoolean('import_all') ?? false;
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+      const analysis = analyzeInputUrl(query);
+      if (analysis.isPlaylist) {
+        const playlist = await this.ytdlp.inspectPlaylist(query);
+        if (playlist.entries.length === 0) {
+          await interaction.editReply(
+            buildV2NoticePayload('❌ 此合輯連結中找不到任何可播放的曲目。', 'error'),
+          );
+          return;
+        }
+        if (!importAll) {
+          const session = this.playlistStore.create({
+            guildId,
+            userId: interaction.user.id,
+            userName: actorName,
+            voiceChannelId: member.voice.channel?.id ?? '',
+            playlist,
+            target: 'default_playlist',
+          });
+          await interaction.editReply(buildPlaylistPickerPayload(session, 0));
+          return;
+        }
+
+        const now = Date.now();
+        const { added, skippedDuplicates, rejectedLimit } = this.db.addDefaultPlaylistTracks(
+          guildId,
+          playlist.entries.map((e) => ({
+            trackKey: e.trackKey,
+            title: e.title,
+            author: e.author,
+            url: e.url,
+            durationSec: e.durationSec,
+            thumbnail: e.thumbnail,
+            source: playlist.source,
+            addedById: interaction.user.id,
+            addedByName: actorName,
+            addedAt: now,
+          })),
+        );
+        player.onDefaultPlaylistChanged();
+        this.panelManager.scheduleRefresh(guildId, 200);
+
+        const extras: string[] = [];
+        if (skippedDuplicates > 0) extras.push(`略過 ${skippedDuplicates} 首重複`);
+        if (rejectedLimit > 0) extras.push(`超出上限略過 ${rejectedLimit} 首`);
+        const extraText = extras.length > 0 ? `（${extras.join('，')}）` : '';
+        const msg = `✅ 已從「${truncate(playlist.title, 45)}」匯入 **${added.length}** 首曲目至預設播放清單${extraText}`;
+        await this.actionLogs.log({
+          guildId,
+          actorId: interaction.user.id,
+          actorName,
+          source: 'discord',
+          action: '匯入預設播放清單',
+          details: msg,
+        });
+        await interaction.editReply(buildV2NoticePayload(msg, added.length > 0 ? 'success' : 'warning'));
+        return;
+      }
+
+      const track = await this.ytdlp.resolveSingleTrack(query, {
+        id: interaction.user.id,
+        name: actorName,
+      });
+      const { added, skippedDuplicates, rejectedLimit } = this.db.addDefaultPlaylistTracks(guildId, [
+        {
+          trackKey: track.trackKey,
+          title: track.title,
+          author: track.author,
+          url: track.url,
+          durationSec: track.durationSec,
+          thumbnail: track.thumbnail,
+          source: track.source,
+          addedById: interaction.user.id,
+          addedByName: actorName,
+          addedAt: Date.now(),
+        },
+      ]);
+
+      if (added.length === 0) {
+        const reason = skippedDuplicates > 0 ? '此曲目已存在於預設播放清單中。' : '預設播放清單已達 500 首上限。';
+        await interaction.editReply(buildV2NoticePayload(`⚠️ ${reason}`, 'warning'));
+        return;
+      }
+
+      player.onDefaultPlaylistChanged();
+      this.panelManager.scheduleRefresh(guildId, 200);
+
+      const msg = `✅ 已將 **${truncate(track.title, 70)}** \`[${formatDuration(track.durationSec)}]\` 加入預設播放清單。`;
+      await this.actionLogs.log({
+        guildId,
+        actorId: interaction.user.id,
+        actorName,
+        source: 'discord',
+        action: '新增預設播放清單曲目',
+        details: `${track.title} (${formatDuration(track.durationSec)})`,
+      });
+      await interaction.editReply(buildV2NoticePayload(msg, 'success'));
+      return;
+    }
+
+    if (sub === 'remove') {
+      const index = interaction.options.getInteger('index', true) - 1;
+      const removed = this.db.removeDefaultPlaylistTrackByIndex(guildId, index);
+      if (!removed) {
+        await interaction.reply(
+          toEphemeralV2(buildV2NoticePayload('⚠️ 找不到該序號的預設清單曲目。', 'warning')),
+        );
+        return;
+      }
+      player.onDefaultPlaylistChanged();
+      this.panelManager.scheduleRefresh(guildId, 200);
+      const msg = `🗑️ 已從預設播放清單移除第 ${index + 1} 首：**${truncate(removed.title, 60)}**`;
+      await this.actionLogs.log({
+        guildId,
+        actorId: interaction.user.id,
+        actorName,
+        source: 'discord',
+        action: '移除預設播放清單曲目',
+        details: msg,
+      });
+      await this.actionLogs.replyFeedback(interaction, guildId, msg);
+      return;
+    }
+
+    if (sub === 'clear') {
+      const count = this.db.clearDefaultPlaylist(guildId);
+      player.onDefaultPlaylistChanged();
+      this.panelManager.scheduleRefresh(guildId, 200);
+      const msg = `🗑️ 已清空預設播放清單（共移除 ${count} 首曲目）。`;
+      await this.actionLogs.log({
+        guildId,
+        actorId: interaction.user.id,
+        actorName,
+        source: 'discord',
+        action: '清空預設播放清單',
+        details: msg,
+      });
+      await this.actionLogs.replyFeedback(interaction, guildId, msg);
+      return;
+    }
+
+    if (sub === 'config') {
+      const enabled = interaction.options.getBoolean('enabled');
+      const mode = interaction.options.getString('mode') as DefaultPlaylistMode | null;
+      const interrupt = interaction.options.getBoolean('interrupt_on_request');
+      const patch: Record<string, unknown> = {};
+      if (enabled !== null) patch.defaultPlaylistEnabled = enabled;
+      if (mode !== null) patch.defaultPlaylistMode = mode;
+      if (interrupt !== null) patch.defaultPlaylistInterruptOnRequest = interrupt;
+
+      if (Object.keys(patch).length === 0) {
+        const s = this.db.getGuildSettings(guildId);
+        const tracks = this.db.listDefaultPlaylistTracks(guildId);
+        await interaction.reply(
+          toEphemeralV2(buildDefaultPlaylistViewPayload(tracks, s, 1)),
+        );
+        return;
+      }
+
+      const updated = this.db.updateGuildSettings(guildId, patch);
+      player.onSettingsChanged(false);
+      this.panelManager.scheduleRefresh(guildId, 200);
+
+      const summary = `預設清單：${updated.defaultPlaylistEnabled ? '開啟' : '關閉'}｜順序：${updated.defaultPlaylistMode === 'sequential' ? '依序循環' : '隨機播放'}｜新點歌：${updated.defaultPlaylistInterruptOnRequest ? '立即插播' : '等本首播完'}`;
+      await this.actionLogs.log({
+        guildId,
+        actorId: interaction.user.id,
+        actorName,
+        source: 'discord',
+        action: '更新預設播放清單設定',
+        details: summary,
+      });
+      await interaction.reply(
+        toEphemeralV2(buildV2NoticePayload(`✅ 已更新預設播放清單設定！\n${summary}`, 'success')),
+      );
+      return;
+    }
+
+    if (sub === 'play') {
+      if (!player.getVoiceChannelId()) {
+        await this.ensureUserVoiceAndJoin(member, guildId);
+      }
+      const res = player.startDefaultPlaylist();
+      const msgMap: Record<typeof res, string> = {
+        started: '📻 已開始播放預設播放清單！',
+        already_playing_default: '📻 目前已經正在播放預設播放清單。',
+        already_playing_user: '🎵 目前正在播放使用者點的歌曲，播完後會自動接續預設播放清單。',
+        empty: '⚠️ 預設播放清單目前是空的，請先使用 `/default-playlist add` 新增曲目。',
+        disabled: '⚠️ 本伺服器已停用預設播放清單，請先使用 `/default-playlist config enabled:true` 開啟。',
+        not_connected: '⚠️ 機器人尚未加入語音頻道。',
+        no_humans: '⚠️ 語音頻道內目前沒有成員。',
+      };
+      if (res === 'started') {
+        await this.actionLogs.log({
+          guildId,
+          actorId: interaction.user.id,
+          actorName,
+          source: 'discord',
+          action: '播放預設播放清單',
+          details: '從 Discord 啟動預設播放清單播放',
+        });
+      }
+      await this.actionLogs.replyFeedback(interaction, guildId, msgMap[res]);
     }
   }
 

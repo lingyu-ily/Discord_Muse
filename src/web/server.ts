@@ -60,6 +60,9 @@ const guildSettingsPatchSchema = z.object({
   normalizeTargetLufs: z.number().min(-24).max(-5).optional(),
   maxQueueSize: z.number().int().min(10).max(2000).optional(),
   djRoleId: z.string().nullable().optional(),
+  defaultPlaylistEnabled: z.boolean().optional(),
+  defaultPlaylistMode: z.enum(['shuffle', 'sequential']).optional(),
+  defaultPlaylistInterruptOnRequest: z.boolean().optional(),
 });
 
 const globalSettingsPatchSchema = z.object({
@@ -459,6 +462,187 @@ export function createWebServer(deps: WebServerDeps) {
       details: `將第 ${from + 1} 首移動至第 ${to + 1} 首`,
     });
     res.json({ ok: true, state: player.getSnapshot() });
+  });
+
+  // ==================== Default Playlist Endpoints ====================
+
+  const buildDefaultPlaylistResponse = (guildId: string) => {
+    const s = db.getGuildSettings(guildId);
+    const tracks = db.listDefaultPlaylistTracks(guildId).map((t) => {
+      const st = cache.getTrackCacheStatus(t.trackKey);
+      return { ...t, cacheState: st.state, cacheProgress: st.progress };
+    });
+    return {
+      settings: {
+        defaultPlaylistEnabled: s.defaultPlaylistEnabled,
+        defaultPlaylistMode: s.defaultPlaylistMode,
+        defaultPlaylistInterruptOnRequest: s.defaultPlaylistInterruptOnRequest,
+      },
+      tracks,
+      state: players.getOrCreate(guildId).getSnapshot(),
+    };
+  };
+
+  api.get('/guilds/:guildId/default-playlist', (req, res) => {
+    res.json(buildDefaultPlaylistResponse(req.params.guildId));
+  });
+
+  api.post('/guilds/:guildId/default-playlist/tracks', async (req, res) => {
+    const schema = z.object({
+      tracks: z.array(enqueueItemSchema).min(1).max(200),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: '曲目資料格式不正確。', issues: parsed.error.issues });
+      return;
+    }
+
+    const guildId = req.params.guildId;
+    const now = Date.now();
+    const { added, skippedDuplicates, rejectedLimit } = db.addDefaultPlaylistTracks(
+      guildId,
+      parsed.data.tracks.map((item) => ({
+        trackKey: item.trackKey || buildTrackKey(item.url),
+        title: item.title,
+        author: item.author,
+        url: item.url,
+        durationSec: item.durationSec,
+        thumbnail: item.thumbnail ?? null,
+        source: item.source,
+        addedById: 'web-admin',
+        addedByName: 'Web Admin',
+        addedAt: now,
+      })),
+    );
+
+    const player = players.getOrCreate(guildId);
+    player.onDefaultPlaylistChanged();
+    panelManager.scheduleRefresh(guildId, 200);
+
+    if (added.length > 0) {
+      const summary =
+        added.length === 1
+          ? `新增「${truncate(added[0].title, 60)}」至預設播放清單`
+          : `新增 ${added.length} 首曲目至預設播放清單`;
+      await actionLogs.log({
+        guildId,
+        actorId: 'web-admin',
+        actorName: 'Web Admin',
+        source: 'web',
+        action: '新增預設播放清單曲目',
+        details: summary,
+      });
+    }
+
+    res.json({
+      ok: true,
+      addedCount: added.length,
+      skippedDuplicates,
+      rejectedLimit,
+      ...buildDefaultPlaylistResponse(guildId),
+    });
+  });
+
+  api.post('/guilds/:guildId/default-playlist/remove', async (req, res) => {
+    const guildId = req.params.guildId;
+    const ids = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : null;
+    const indices = Array.isArray(req.body?.indices) ? (req.body.indices as number[]) : null;
+
+    let targetIds: string[] = [];
+    if (ids) {
+      targetIds = ids;
+    } else if (indices) {
+      const list = db.listDefaultPlaylistTracks(guildId);
+      targetIds = indices
+        .filter((i) => Number.isInteger(i) && i >= 0 && i < list.length)
+        .map((i) => list[i].id);
+    }
+
+    const removed = db.removeDefaultPlaylistTracks(guildId, targetIds);
+    const player = players.getOrCreate(guildId);
+    player.onDefaultPlaylistChanged();
+    panelManager.scheduleRefresh(guildId, 200);
+
+    if (removed.length > 0) {
+      await actionLogs.log({
+        guildId,
+        actorId: 'web-admin',
+        actorName: 'Web Admin',
+        source: 'web',
+        action: '移除預設播放清單曲目',
+        details: `移除 ${removed.length} 首：${removed.slice(0, 3).map((t) => truncate(t.title, 35)).join('、')}`,
+      });
+    }
+
+    res.json({
+      ok: true,
+      removedCount: removed.length,
+      ...buildDefaultPlaylistResponse(guildId),
+    });
+  });
+
+  api.post('/guilds/:guildId/default-playlist/move', async (req, res) => {
+    const guildId = req.params.guildId;
+    const from = Number(req.body?.from);
+    const to = Number(req.body?.to);
+    const ok = db.moveDefaultPlaylistTrack(guildId, from, to);
+    if (!ok) {
+      res.status(400).json({ error: '無效的預設播放清單索引。' });
+      return;
+    }
+    players.getOrCreate(guildId).onDefaultPlaylistChanged();
+    await actionLogs.log({
+      guildId,
+      actorId: 'web-admin',
+      actorName: 'Web Admin',
+      source: 'web',
+      action: '調整預設播放清單順序',
+      details: `將第 ${from + 1} 首移動至第 ${to + 1} 首`,
+    });
+    res.json({ ok: true, ...buildDefaultPlaylistResponse(guildId) });
+  });
+
+  api.post('/guilds/:guildId/default-playlist/clear', async (req, res) => {
+    const guildId = req.params.guildId;
+    const removedCount = db.clearDefaultPlaylist(guildId);
+    players.getOrCreate(guildId).onDefaultPlaylistChanged();
+    panelManager.scheduleRefresh(guildId, 200);
+    await actionLogs.log({
+      guildId,
+      actorId: 'web-admin',
+      actorName: 'Web Admin',
+      source: 'web',
+      action: '清空預設播放清單',
+      details: `已清空 ${removedCount} 首曲目`,
+    });
+    res.json({ ok: true, removedCount, ...buildDefaultPlaylistResponse(guildId) });
+  });
+
+  api.post('/guilds/:guildId/default-playlist/play', async (req, res) => {
+    const guildId = req.params.guildId;
+    const player = players.getOrCreate(guildId);
+    const voiceChannelId =
+      typeof req.body?.voiceChannelId === 'string' ? req.body.voiceChannelId : '';
+
+    try {
+      if (!player.getVoiceChannelId() && voiceChannelId) {
+        await bot.joinVoiceChannelById(guildId, voiceChannelId);
+      }
+      const result = player.startDefaultPlaylist();
+      if (result === 'started') {
+        await actionLogs.log({
+          guildId,
+          actorId: 'web-admin',
+          actorName: 'Web Admin',
+          source: 'web',
+          action: '播放預設播放清單',
+          details: '從網頁後台啟動預設播放清單播放',
+        });
+      }
+      res.json({ ok: true, result, state: player.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   api.get('/guilds/:guildId/settings', (req, res) => {

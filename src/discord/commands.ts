@@ -98,6 +98,74 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
     new SlashCommandBuilder().setName('clear').setDescription('清空目前待播佇列'),
 
     new SlashCommandBuilder()
+      .setName('default-playlist')
+      .setDescription('管理無歌曲播放時自動播放的預設播放清單')
+      .addSubcommand((sub) =>
+        sub
+          .setName('view')
+          .setDescription('檢視本伺服器的預設播放清單與設定狀態')
+          .addIntegerOption((opt) =>
+            opt.setName('page').setDescription('頁數（預設第 1 頁）').setMinValue(1),
+          ),
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('add')
+          .setDescription('加入歌曲或匯入合輯至預設播放清單')
+          .addStringOption((opt) =>
+            opt
+              .setName('query')
+              .setDescription('音樂連結、含 &list= 的合輯網址，或搜尋關鍵字')
+              .setRequired(true),
+          )
+          .addBooleanOption((opt) =>
+            opt
+              .setName('import_all')
+              .setDescription('貼上播放清單／合輯網址時直接全部匯入（預設開啟勾選選單）'),
+          ),
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('remove')
+          .setDescription('依序號移除預設播放清單中的單首歌曲')
+          .addIntegerOption((opt) =>
+            opt
+              .setName('index')
+              .setDescription('預設播放清單中的曲目序號（從 1 開始）')
+              .setMinValue(1)
+              .setRequired(true),
+          ),
+      )
+      .addSubcommand((sub) =>
+        sub.setName('clear').setDescription('清空本伺服器的預設播放清單'),
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('config')
+          .setDescription('調整預設播放清單的啟用開關、順序模式與點歌插播設定')
+          .addBooleanOption((opt) =>
+            opt.setName('enabled').setDescription('是否啟用無歌曲播放時自動播放預設清單'),
+          )
+          .addStringOption((opt) =>
+            opt
+              .setName('mode')
+              .setDescription('預設播放清單的播放順序')
+              .addChoices(
+                { name: '隨機播放（不重複一輪）', value: 'shuffle' },
+                { name: '依序循環播放', value: 'sequential' },
+              ),
+          )
+          .addBooleanOption((opt) =>
+            opt
+              .setName('interrupt_on_request')
+              .setDescription('播預設清單時若有人新點歌，是否立即切歌插播'),
+          ),
+      )
+      .addSubcommand((sub) =>
+        sub.setName('play').setDescription('立即開始播放本伺服器的預設播放清單'),
+      ),
+
+    new SlashCommandBuilder()
       .setName('cache')
       .setDescription('檢視或清理本機音樂預先緩存')
       .addStringOption((opt) =>

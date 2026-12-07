@@ -9,6 +9,7 @@ import {
 import type {
   ActionLogEntry,
   ActionSource,
+  DefaultPlaylistTrack,
   GlobalSettings,
   GuildPlayerSnapshot,
   GuildSettings,
@@ -43,7 +44,7 @@ export function buildQueueViewPayload(snap: GuildPlayerSnapshot): V2MessagePaylo
           .join('\n') + (snap.queue.length > 15 ? `\n\n*...共 ${snap.queue.length} 首曲目*` : '');
 
   const currentLine = snap.currentTrack
-    ? `**正在播放**：${formatMarkdownLink(truncate(snap.currentTrack.title, 65), snap.currentTrack.url)} \`[${formatDuration(snap.currentTrack.durationSec)}]\``
+    ? `**正在播放**：${snap.playingDefaultPlaylist ? '📻 ' : ''}${formatMarkdownLink(truncate(snap.currentTrack.title, 65), snap.currentTrack.url)} \`[${formatDuration(snap.currentTrack.durationSec)}]\``
     : null;
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -179,6 +180,17 @@ export function buildSettingsViewPayload(
     .addTextDisplayComponents(
       createTextDisplay(
         [
+          '**📻 預設播放清單設定**',
+          `自動播放預設清單：**${s.defaultPlaylistEnabled ? '開啟' : '關閉'}**`,
+          `播放順序：**${s.defaultPlaylistMode === 'sequential' ? '依序循環' : '隨機播放'}**`,
+          `有人點歌時立即插播：**${s.defaultPlaylistInterruptOnRequest ? '開啟（立即切歌）' : '關閉（等本首播完）'}**`,
+        ].join('\n'),
+      ),
+    )
+    .addSeparatorComponents(createDivider())
+    .addTextDisplayComponents(
+      createTextDisplay(
+        [
           '**📡 RPC 播放狀態顯示**',
           `Bot 活動狀態（全域）：**${g.rpcPresenceEnabled ? `開啟 (${g.rpcActivityType})` : '關閉'}**`,
           `語音頻道狀態列：**${s.voiceStatusEnabled ? `開啟 (\`${s.voiceStatusTemplate}\`)` : '關閉'}**`,
@@ -203,6 +215,53 @@ export function buildActionLogPayload(entry: ActionLogEntry): V2MessagePayload {
           entry.details,
           `-# <t:${unix}:f>`,
         ].join('\n'),
+      ),
+    );
+
+  return toV2Payload(container);
+}
+
+export function buildDefaultPlaylistViewPayload(
+  tracks: DefaultPlaylistTrack[],
+  settings: GuildSettings,
+  requestedPage = 1,
+): V2MessagePayload {
+  const pageSize = 15;
+  const totalPages = Math.max(1, Math.ceil(tracks.length / pageSize));
+  const page = Math.max(1, Math.min(totalPages, Math.floor(requestedPage)));
+  const start = (page - 1) * pageSize;
+  const slice = tracks.slice(start, start + pageSize);
+
+  const modeLabel = settings.defaultPlaylistMode === 'sequential' ? '依序循環' : '隨機播放';
+  const interruptLabel = settings.defaultPlaylistInterruptOnRequest ? '立即插播' : '等本首播完';
+
+  const listBody =
+    slice.length === 0
+      ? '*目前預設播放清單為空，請使用 `/default-playlist add` 或網頁後台新增歌曲。*'
+      : slice
+          .map(
+            (t, idx) =>
+              `\`${start + idx + 1}.\` ${t.cacheState === 'cached' ? '💾' : '📻'} ${formatMarkdownLink(truncate(t.title, 52), t.url)} \`[${formatDuration(t.durationSec)}]\``,
+          )
+          .join('\n') +
+        (totalPages > 1 ? `\n\n*第 ${page} / ${totalPages} 頁（共 ${tracks.length} 首）*` : '');
+
+  const container = new ContainerBuilder()
+    .setAccentColor(settings.defaultPlaylistEnabled ? V2_COLORS.primary : V2_COLORS.idle)
+    .addTextDisplayComponents(
+      createTextDisplay(
+        [
+          `### 📻 預設播放清單 (${tracks.length} 首)`,
+          `狀態：**${settings.defaultPlaylistEnabled ? '已啟用' : '已停用'}**　｜　順序：**${modeLabel}**　｜　新點歌：**${interruptLabel}**`,
+        ].join('\n'),
+      ),
+    )
+    .addSeparatorComponents(createDivider())
+    .addTextDisplayComponents(createTextDisplay(listBody))
+    .addSeparatorComponents(createDivider(false))
+    .addTextDisplayComponents(
+      createTextDisplay(
+        '-# 指令：`/default-playlist add` 新增 • `/default-playlist remove` 移除 • `/default-playlist config` 調整設定',
       ),
     );
 

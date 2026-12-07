@@ -495,6 +495,13 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
                         : '待機中'}
                 </span>
 
+                {state?.playingDefaultPlaylist && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-violet-500/20 text-violet-200 border border-violet-500/35">
+                    <Radio className="h-3 w-3" />
+                    預設播放清單
+                  </span>
+                )}
+
                 {track && (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs bg-slate-800 text-slate-300">
                     <HardDrive className="h-3 w-3 text-emerald-400" />
@@ -702,8 +709,17 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
         </div>
 
         {!state || state.queue.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500">
-            待播佇列目前為空。在上方輸入欄貼上連結即可新增音樂！
+          <div className="p-10 text-center text-sm text-slate-500 space-y-1">
+            <div>待播佇列目前為空。在上方輸入欄貼上連結即可新增音樂！</div>
+            {state?.defaultPlaylistEnabled && state.defaultPlaylistCount > 0 && (
+              <div className="text-xs text-violet-300/80">
+                📻 預設播放清單已啟用（{state.defaultPlaylistCount} 首 •{' '}
+                {state.defaultPlaylistMode === 'sequential' ? '依序循環' : '隨機播放'}）
+                {state.defaultPlaylistSuppressed
+                  ? ' — 目前因手動停止待機中，按播放即可恢復'
+                  : ' — 沒有點歌時會自動接播'}
+              </div>
+            )}
           </div>
         ) : (
           <div className="divide-y divide-slate-800/70">

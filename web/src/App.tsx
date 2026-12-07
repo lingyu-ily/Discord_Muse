@@ -3,6 +3,7 @@ import { io, type Socket } from 'socket.io-client';
 import {
   Disc3,
   Globe,
+  ListMusic,
   LogOut,
   Music,
   RefreshCw,
@@ -10,6 +11,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { apiRequest } from './api';
+import { DefaultPlaylistPage } from './pages/DefaultPlaylistPage';
 import { GlobalSettingsPage } from './pages/GlobalSettingsPage';
 import { GuildSettingsPage } from './pages/GuildSettingsPage';
 import { LoginPage } from './pages/LoginPage';
@@ -17,7 +19,7 @@ import { LogsPage } from './pages/LogsPage';
 import { PlayerPage } from './pages/PlayerPage';
 import type { ActionLogEntry, GuildPlayerSnapshot, GuildSummary } from './types';
 
-type Tab = 'player' | 'guild-settings' | 'global' | 'logs';
+type Tab = 'player' | 'default-playlist' | 'guild-settings' | 'global' | 'logs';
 
 export function App() {
   const [authChecked, setAuthChecked] = useState(false);
@@ -200,6 +202,7 @@ export function App() {
           {(
             [
               { id: 'player', label: '播放狀態控制', icon: Music },
+              { id: 'default-playlist', label: '預設播放清單', icon: ListMusic },
               { id: 'guild-settings', label: '伺服器設定', icon: Settings },
               { id: 'logs', label: '操作紀錄', icon: ScrollText },
               { id: 'global', label: '全域 / RPC / 緩存', icon: Globe },
@@ -253,6 +256,13 @@ export function App() {
           <PlayerPage
             guild={activeGuild}
             state={playerState}
+            onStateChange={setPlayerState}
+            onNotify={notify}
+          />
+        ) : tab === 'default-playlist' ? (
+          <DefaultPlaylistPage
+            guild={activeGuild}
+            playerState={playerState}
             onStateChange={setPlayerState}
             onNotify={notify}
           />

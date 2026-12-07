@@ -19,8 +19,18 @@ import type { GuildPlayerSnapshot, LoopMode, Track } from '../types/music.js';
 import { buildNormalizationFilter } from './audioFilters.js';
 import type { BinaryManager } from './binaryManager.js';
 import type { CacheManager } from './cacheManager.js';
+import { DefaultPlaylistSelector, defaultPlaylistTrackToTrack } from './defaultPlaylist.js';
 import { EmptyChannelController } from './emptyChannelController.js';
 import type { YtDlpService } from './ytdlp.js';
+
+export type StartDefaultPlaylistResult =
+  | 'started'
+  | 'already_playing_user'
+  | 'already_playing_default'
+  | 'empty'
+  | 'disabled'
+  | 'not_connected'
+  | 'no_humans';
 
 export interface VoiceJoinTarget {
   channelId: string;
@@ -47,6 +57,11 @@ export class GuildPlayer extends EventEmitter {
   private seekOffsetSec = 0;
   private playGeneration = 0;
   private suppressNextIdle = false;
+
+  private readonly defaultSelector = new DefaultPlaylistSelector();
+  private defaultPlaylistSuppressed = false;
+  private consecutiveDefaultErrors = 0;
+  private pendingNextDefaultKey: string | null = null;
 
   private readonly emptyController: EmptyChannelController;
 
@@ -122,6 +137,7 @@ export class GuildPlayer extends EventEmitter {
     );
 
     this.audioPlayer.on(AudioPlayerStatus.Playing, () => {
+      this.consecutiveDefaultErrors = 0;
       if (this.emptyController.isPausedByEmptyChannel()) {
         this.audioPlayer.pause(true);
         this.status = 'paused';
@@ -149,6 +165,9 @@ export class GuildPlayer extends EventEmitter {
 
     this.audioPlayer.on('error', (err) => {
       console.error(`[GuildPlayer ${this.guildId}] AudioPlayer 錯誤:`, err.message);
+      if (this.currentTrack?.isDefaultPlaylist) {
+        this.consecutiveDefaultErrors++;
+      }
       this.killFfmpeg();
       void this.handleTrackFinished();
     });
@@ -158,6 +177,7 @@ export class GuildPlayer extends EventEmitter {
     const keys: string[] = [];
     if (this.currentTrack) keys.push(this.currentTrack.trackKey);
     for (const t of this.queue) keys.push(t.trackKey);
+    if (this.pendingNextDefaultKey) keys.push(this.pendingNextDefaultKey);
     return keys;
   }
 
@@ -190,6 +210,8 @@ export class GuildPlayer extends EventEmitter {
       return { ...t, cacheState: st.state, cacheProgress: st.progress };
     };
 
+    const defaultPlaylistCount = this.db.countDefaultPlaylistTracks(this.guildId);
+
     return {
       guildId: this.guildId,
       voiceChannelId: this.voiceChannelId,
@@ -207,11 +229,29 @@ export class GuildPlayer extends EventEmitter {
       loopMode: this.loopMode,
       queue: this.queue.map(syncTrack),
       historyCount: this.history.length,
+      playingDefaultPlaylist: Boolean(this.currentTrack?.isDefaultPlaylist),
+      defaultPlaylistEnabled: settings.defaultPlaylistEnabled,
+      defaultPlaylistMode: settings.defaultPlaylistMode,
+      defaultPlaylistCount,
+      defaultPlaylistSuppressed: this.defaultPlaylistSuppressed,
       updatedAt: Date.now(),
     };
   }
 
+  private hasEnabledDefaultPlaylist(): boolean {
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (!settings.defaultPlaylistEnabled) return false;
+    return this.db.countDefaultPlaylistTracks(this.guildId) > 0;
+  }
+
+  private canAutoStartDefaultPlaylist(): boolean {
+    return !this.defaultPlaylistSuppressed && this.hasEnabledDefaultPlaylist();
+  }
+
   async join(target: VoiceJoinTarget): Promise<void> {
+    this.defaultPlaylistSuppressed = false;
+    this.consecutiveDefaultErrors = 0;
+
     if (
       this.connection &&
       this.voiceChannelId === target.channelId &&
@@ -219,6 +259,13 @@ export class GuildPlayer extends EventEmitter {
     ) {
       this.voiceChannelName = target.channelName;
       this.emptyController.setConnected(true, target.humanCount);
+      if (
+        !this.currentTrack &&
+        target.humanCount > 0 &&
+        (this.queue.length > 0 || this.canAutoStartDefaultPlaylist())
+      ) {
+        void this.playNext();
+      }
       return;
     }
 
@@ -277,8 +324,12 @@ export class GuildPlayer extends EventEmitter {
     }
     this.emitState();
 
-    // If queue already has restored tracks and player is idle, auto-start if humans are present
-    if (!this.currentTrack && this.queue.length > 0 && target.humanCount > 0) {
+    // If queue has restored tracks or default playlist is enabled, auto-start if humans are present
+    if (
+      !this.currentTrack &&
+      target.humanCount > 0 &&
+      (this.queue.length > 0 || this.canAutoStartDefaultPlaylist())
+    ) {
       void this.playNext();
     }
   }
@@ -290,13 +341,16 @@ export class GuildPlayer extends EventEmitter {
     this.audioPlayer.stop(true);
     this.killFfmpeg();
     this.currentResource = null;
+    this.pendingNextDefaultKey = null;
 
     if (clearQueue) {
       this.queue = [];
       this.currentTrack = null;
     } else if (this.currentTrack) {
-      // Put current track back at top of queue so user doesn't lose progress
-      this.queue.unshift(this.currentTrack);
+      // Put user-requested track back at top of queue; never pollute user queue with default playlist tracks
+      if (!this.currentTrack.isDefaultPlaylist) {
+        this.queue.unshift(this.currentTrack);
+      }
       this.currentTrack = null;
     }
 
@@ -331,7 +385,18 @@ export class GuildPlayer extends EventEmitter {
 
   updateVoiceChannelMembers(humanCount: number, channelName?: string): void {
     if (channelName) this.voiceChannelName = channelName;
+    const prevHumans = this.emptyController.getHumanCount();
     this.emptyController.updateHumanCount(humanCount);
+    if (
+      prevHumans === 0 &&
+      humanCount > 0 &&
+      this.connection &&
+      !this.currentTrack &&
+      this.status === 'idle' &&
+      (this.queue.length > 0 || this.canAutoStartDefaultPlaylist())
+    ) {
+      void this.playNext();
+    }
   }
 
   enqueue(tracks: Track[], playNow = false): { added: Track[]; rejectedCount: number } {
@@ -339,6 +404,11 @@ export class GuildPlayer extends EventEmitter {
     const available = Math.max(0, settings.maxQueueSize - this.queue.length);
     const accepted = tracks.slice(0, available);
     const rejectedCount = tracks.length - accepted.length;
+
+    if (accepted.length > 0) {
+      this.defaultPlaylistSuppressed = false;
+      this.consecutiveDefaultErrors = 0;
+    }
 
     if (playNow) {
       this.queue.unshift(...accepted);
@@ -351,6 +421,20 @@ export class GuildPlayer extends EventEmitter {
     this.persistQueue();
 
     if (!this.currentTrack && this.connection && this.queue.length > 0) {
+      void this.playNext();
+    } else if (
+      accepted.length > 0 &&
+      this.connection &&
+      this.currentTrack?.isDefaultPlaylist &&
+      settings.defaultPlaylistInterruptOnRequest
+    ) {
+      // Interrupt default playlist immediately when configured to prioritize user requests
+      this.playGeneration++;
+      this.suppressNextIdle = true;
+      this.audioPlayer.stop(true);
+      this.killFfmpeg();
+      this.currentResource = null;
+      this.pendingNextDefaultKey = null;
       void this.playNext();
     } else {
       this.emitState();
@@ -367,25 +451,82 @@ export class GuildPlayer extends EventEmitter {
     }
 
     const next = this.queue.shift();
-    if (!next) {
-      this.currentTrack = null;
-      this.status = 'idle';
+    if (next) {
+      this.pendingNextDefaultKey = null;
+      this.currentTrack = next;
       this.seekOffsetSec = 0;
       this.persistQueue();
-      this.emitState();
+
+      // Prioritize pre-caching upcoming 3 tracks right away
+      if (this.queue.length > 0) {
+        this.cache.schedulePreCache(this.queue.slice(0, 3), 2);
+      }
+
+      await this.startStreamForCurrent(0);
       return;
     }
 
-    this.currentTrack = next;
-    this.seekOffsetSec = 0;
-    this.persistQueue();
+    // Queue is empty: fall back to guild default playlist if enabled, not suppressed, and humans present
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (
+      !this.defaultPlaylistSuppressed &&
+      settings.defaultPlaylistEnabled &&
+      this.emptyController.getHumanCount() > 0
+    ) {
+      const defaultTracks = this.db.listDefaultPlaylistTracks(this.guildId);
+      if (defaultTracks.length > 0) {
+        const errorLimit = Math.min(defaultTracks.length, 5);
+        if (this.consecutiveDefaultErrors >= errorLimit) {
+          this.pendingNextDefaultKey = null;
+          this.currentTrack = null;
+          this.status = 'idle';
+          this.seekOffsetSec = 0;
+          this.persistQueue();
+          this.emit('defaultPlaylistErrorLimit', {
+            guildId: this.guildId,
+            errorCount: this.consecutiveDefaultErrors,
+          });
+          this.emitState();
+          return;
+        }
 
-    // Prioritize pre-caching upcoming 3 tracks right away
-    if (this.queue.length > 0) {
-      this.cache.schedulePreCache(this.queue.slice(0, 3), 2);
+        const picked = this.defaultSelector.consumeNext(
+          defaultTracks,
+          settings.defaultPlaylistMode,
+        );
+        if (picked) {
+          const track = defaultPlaylistTrackToTrack(picked);
+          const cacheSt = this.cache.getTrackCacheStatus(track.trackKey);
+          track.cacheState = cacheSt.state;
+          track.cacheProgress = cacheSt.progress;
+
+          this.currentTrack = track;
+          this.seekOffsetSec = 0;
+          this.persistQueue();
+
+          const upcoming = this.defaultSelector.peekNext(
+            defaultTracks,
+            settings.defaultPlaylistMode,
+          );
+          if (upcoming && upcoming.trackKey !== track.trackKey) {
+            this.pendingNextDefaultKey = upcoming.trackKey;
+            this.cache.schedulePreCache([defaultPlaylistTrackToTrack(upcoming)], 8);
+          } else {
+            this.pendingNextDefaultKey = null;
+          }
+
+          await this.startStreamForCurrent(0);
+          return;
+        }
+      }
     }
 
-    await this.startStreamForCurrent(0);
+    this.pendingNextDefaultKey = null;
+    this.currentTrack = null;
+    this.status = 'idle';
+    this.seekOffsetSec = 0;
+    this.persistQueue();
+    this.emitState();
   }
 
   private async startStreamForCurrent(seekSec: number): Promise<void> {
@@ -417,6 +558,9 @@ export class GuildPlayer extends EventEmitter {
         inputSource = await this.ytdlp.getDirectStreamUrl(track.url);
       } catch (err) {
         console.error(`[GuildPlayer ${this.guildId}] 無法播放 ${track.title}:`, (err as Error).message);
+        if (track.isDefaultPlaylist) {
+          this.consecutiveDefaultErrors++;
+        }
         this.emit('trackError', { guildId: this.guildId, track, error: (err as Error).message });
         if (gen === this.playGeneration) {
           await this.playNext();
@@ -494,7 +638,7 @@ export class GuildPlayer extends EventEmitter {
     }
 
     this.pushHistory(finished);
-    if (this.loopMode === 'queue') {
+    if (this.loopMode === 'queue' && !finished.isDefaultPlaylist) {
       this.queue.push({ ...finished, id: `${finished.id}` });
     }
 
@@ -518,7 +662,9 @@ export class GuildPlayer extends EventEmitter {
 
   resume(): boolean {
     if (!this.currentTrack) {
-      if (this.queue.length > 0 && this.connection) {
+      if (this.connection && (this.queue.length > 0 || this.hasEnabledDefaultPlaylist())) {
+        this.defaultPlaylistSuppressed = false;
+        this.consecutiveDefaultErrors = 0;
         void this.playNext();
         return true;
       }
@@ -536,11 +682,41 @@ export class GuildPlayer extends EventEmitter {
       this.pause();
       return 'paused';
     }
-    if (this.status === 'paused' || (!this.currentTrack && this.queue.length > 0)) {
+    if (
+      this.status === 'paused' ||
+      (!this.currentTrack &&
+        this.connection &&
+        (this.queue.length > 0 || this.hasEnabledDefaultPlaylist()))
+    ) {
       this.resume();
       return 'playing';
     }
     return 'idle';
+  }
+
+  startDefaultPlaylist(): StartDefaultPlaylistResult {
+    if (!this.connection) return 'not_connected';
+    if (this.emptyController.getHumanCount() === 0) return 'no_humans';
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (!settings.defaultPlaylistEnabled) return 'disabled';
+    if (this.db.countDefaultPlaylistTracks(this.guildId) === 0) return 'empty';
+
+    this.defaultPlaylistSuppressed = false;
+    this.consecutiveDefaultErrors = 0;
+
+    if (this.currentTrack) {
+      if (this.currentTrack.isDefaultPlaylist) {
+        if (this.status === 'paused') {
+          this.resume();
+          return 'started';
+        }
+        return 'already_playing_default';
+      }
+      return 'already_playing_user';
+    }
+
+    void this.playNext();
+    return 'started';
   }
 
   async skip(count = 1): Promise<Track | null> {
@@ -578,7 +754,7 @@ export class GuildPlayer extends EventEmitter {
       return null;
     }
 
-    if (this.currentTrack) {
+    if (this.currentTrack && !this.currentTrack.isDefaultPlaylist) {
       this.queue.unshift(this.currentTrack);
     }
     this.queue.unshift(prev);
@@ -594,6 +770,8 @@ export class GuildPlayer extends EventEmitter {
   stop(): void {
     this.playGeneration++;
     this.suppressNextIdle = true;
+    this.defaultPlaylistSuppressed = true;
+    this.pendingNextDefaultKey = null;
     this.audioPlayer.stop(true);
     this.killFfmpeg();
     this.currentResource = null;
@@ -737,9 +915,35 @@ export class GuildPlayer extends EventEmitter {
     this.emptyController.onSettingsChanged();
     if (normalizationChanged) {
       void this.reloadAudioPipeline();
-    } else {
-      this.emitState();
+      return;
     }
+    if (
+      this.connection &&
+      !this.currentTrack &&
+      this.status === 'idle' &&
+      this.emptyController.getHumanCount() > 0 &&
+      this.canAutoStartDefaultPlaylist()
+    ) {
+      this.consecutiveDefaultErrors = 0;
+      void this.playNext();
+      return;
+    }
+    this.emitState();
+  }
+
+  onDefaultPlaylistChanged(): void {
+    this.consecutiveDefaultErrors = 0;
+    if (
+      this.connection &&
+      !this.currentTrack &&
+      this.status === 'idle' &&
+      this.emptyController.getHumanCount() > 0 &&
+      this.canAutoStartDefaultPlaylist()
+    ) {
+      void this.playNext();
+      return;
+    }
+    this.emitState();
   }
 
   notifyCacheProgress(trackKey: string): void {
@@ -767,9 +971,11 @@ export class GuildPlayer extends EventEmitter {
   }
 
   private persistQueue(): void {
+    // Do not persist default-playlist tracks as user currentTrack
+    const persistedCurrent = this.currentTrack?.isDefaultPlaylist ? null : this.currentTrack;
     this.db.saveGuildQueue(
       this.guildId,
-      this.currentTrack,
+      persistedCurrent,
       this.queue,
       this.loopMode,
       this.volume,

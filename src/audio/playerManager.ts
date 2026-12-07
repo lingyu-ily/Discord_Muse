@@ -51,6 +51,9 @@ export class PlayerManager extends EventEmitter {
       player.on('emptyLeaveTimeout', (payload) => this.emit('emptyLeaveTimeout', payload));
       player.on('voiceChannelLeft', (payload) => this.emit('voiceChannelLeft', payload));
       player.on('trackError', (payload) => this.emit('trackError', payload));
+      player.on('defaultPlaylistErrorLimit', (payload) =>
+        this.emit('defaultPlaylistErrorLimit', payload),
+      );
       this.players.set(guildId, player);
     }
     return player;
