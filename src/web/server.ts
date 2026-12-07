@@ -64,6 +64,11 @@ const guildSettingsPatchSchema = z.object({
   defaultPlaylistEnabled: z.boolean().optional(),
   defaultPlaylistMode: z.enum(['shuffle', 'sequential']).optional(),
   defaultPlaylistInterruptOnRequest: z.boolean().optional(),
+  pauseFadeEnabled: z.boolean().optional(),
+  pauseFadeSec: z.number().min(0.1).max(5).optional(),
+  trackFadeEnabled: z.boolean().optional(),
+  trackFadeMode: z.enum(['sequential', 'crossfade']).optional(),
+  trackFadeSec: z.number().min(0.5).max(15).optional(),
 });
 
 const globalSettingsPatchSchema = z.object({

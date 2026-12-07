@@ -43,7 +43,12 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       require_same_voice_channel INTEGER NOT NULL DEFAULT 0,
       default_playlist_enabled INTEGER NOT NULL DEFAULT 1,
       default_playlist_mode TEXT NOT NULL DEFAULT 'shuffle',
-      default_playlist_interrupt INTEGER NOT NULL DEFAULT 1
+      default_playlist_interrupt INTEGER NOT NULL DEFAULT 1,
+      pause_fade_enabled INTEGER NOT NULL DEFAULT 1,
+      pause_fade_sec REAL NOT NULL DEFAULT 0.8,
+      track_fade_enabled INTEGER NOT NULL DEFAULT 0,
+      track_fade_mode TEXT NOT NULL DEFAULT 'sequential',
+      track_fade_sec REAL NOT NULL DEFAULT 3.0
     );
 
     CREATE TABLE IF NOT EXISTS guild_default_playlist_tracks (
@@ -130,6 +135,31 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
   if (!guildCols.some((c) => c.name === 'require_same_voice_channel')) {
     db.exec(
       'ALTER TABLE guild_settings ADD COLUMN require_same_voice_channel INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'pause_fade_enabled')) {
+    db.exec(
+      'ALTER TABLE guild_settings ADD COLUMN pause_fade_enabled INTEGER NOT NULL DEFAULT 1',
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'pause_fade_sec')) {
+    db.exec(
+      'ALTER TABLE guild_settings ADD COLUMN pause_fade_sec REAL NOT NULL DEFAULT 0.8',
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'track_fade_enabled')) {
+    db.exec(
+      'ALTER TABLE guild_settings ADD COLUMN track_fade_enabled INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'track_fade_mode')) {
+    db.exec(
+      "ALTER TABLE guild_settings ADD COLUMN track_fade_mode TEXT NOT NULL DEFAULT 'sequential'",
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'track_fade_sec')) {
+    db.exec(
+      'ALTER TABLE guild_settings ADD COLUMN track_fade_sec REAL NOT NULL DEFAULT 3.0',
     );
   }
 

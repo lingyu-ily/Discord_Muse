@@ -2,6 +2,8 @@ export type LoopMode = 'off' | 'track' | 'queue';
 
 export type DefaultPlaylistMode = 'shuffle' | 'sequential';
 
+export type TrackFadeMode = 'sequential' | 'crossfade';
+
 export type CacheState = 'idle' | 'queued' | 'downloading' | 'cached' | 'failed';
 
 export type ActionReplyMode = 'ephemeral' | 'channel' | 'channel_autodelete' | 'silent';
@@ -111,6 +113,11 @@ export interface GuildSettings {
   defaultPlaylistEnabled: boolean;
   defaultPlaylistMode: DefaultPlaylistMode;
   defaultPlaylistInterruptOnRequest: boolean;
+  pauseFadeEnabled: boolean;
+  pauseFadeSec: number;
+  trackFadeEnabled: boolean;
+  trackFadeMode: TrackFadeMode;
+  trackFadeSec: number;
 }
 
 export interface CacheEntry {
@@ -160,5 +167,10 @@ export interface GuildPlayerSnapshot {
   defaultPlaylistMode: DefaultPlaylistMode;
   defaultPlaylistCount: number;
   defaultPlaylistSuppressed: boolean;
+  pauseFadeEnabled: boolean;
+  pauseFadeSec: number;
+  trackFadeEnabled: boolean;
+  trackFadeMode: TrackFadeMode;
+  trackFadeSec: number;
   updatedAt: number;
 }

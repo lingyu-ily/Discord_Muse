@@ -14,6 +14,7 @@ import type {
   LoudnessInfo,
   RpcActivityType,
   Track,
+  TrackFadeMode,
 } from '../types/music.js';
 
 export interface NewDefaultPlaylistTrackInput {
@@ -181,6 +182,13 @@ export class AppDatabase {
         row.default_playlist_interrupt === undefined
           ? true
           : Boolean(row.default_playlist_interrupt),
+      pauseFadeEnabled:
+        row.pause_fade_enabled === undefined ? true : Boolean(row.pause_fade_enabled),
+      pauseFadeSec: Number(row.pause_fade_sec ?? 0.8),
+      trackFadeEnabled:
+        row.track_fade_enabled === undefined ? false : Boolean(row.track_fade_enabled),
+      trackFadeMode: row.track_fade_mode === 'crossfade' ? 'crossfade' : 'sequential',
+      trackFadeSec: Number(row.track_fade_sec ?? 3.0),
     };
   }
 
@@ -189,6 +197,13 @@ export class AppDatabase {
     const next: GuildSettings = { ...cur, ...patch, guildId };
     const safeDefaultMode: DefaultPlaylistMode =
       next.defaultPlaylistMode === 'sequential' ? 'sequential' : 'shuffle';
+    const safeTrackFadeMode: TrackFadeMode =
+      next.trackFadeMode === 'crossfade' ? 'crossfade' : 'sequential';
+    const clampTenths = (value: number, min: number, max: number, fallback: number): number => {
+      if (!Number.isFinite(value)) return fallback;
+      const clamped = Math.max(min, Math.min(max, value));
+      return Math.round(clamped * 10) / 10;
+    };
     this.db
       .prepare(
         `UPDATE guild_settings SET
@@ -213,7 +228,12 @@ export class AppDatabase {
           require_same_voice_channel = ?,
           default_playlist_enabled = ?,
           default_playlist_mode = ?,
-          default_playlist_interrupt = ?
+          default_playlist_interrupt = ?,
+          pause_fade_enabled = ?,
+          pause_fade_sec = ?,
+          track_fade_enabled = ?,
+          track_fade_mode = ?,
+          track_fade_sec = ?
         WHERE guild_id = ?`,
       )
       .run(
@@ -239,6 +259,11 @@ export class AppDatabase {
         next.defaultPlaylistEnabled ? 1 : 0,
         safeDefaultMode,
         next.defaultPlaylistInterruptOnRequest ? 1 : 0,
+        next.pauseFadeEnabled ? 1 : 0,
+        clampTenths(Number(next.pauseFadeSec), 0.1, 5.0, 0.8),
+        next.trackFadeEnabled ? 1 : 0,
+        safeTrackFadeMode,
+        clampTenths(Number(next.trackFadeSec), 0.5, 15.0, 3.0),
         guildId,
       );
     return this.getGuildSettings(guildId);

@@ -1,5 +1,6 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import type { Readable } from 'node:stream';
 import {
   AudioPlayerStatus,
   NoSubscriberBehavior,
@@ -14,14 +15,25 @@ import {
   type DiscordGatewayAdapterCreator,
   type VoiceConnection,
 } from '@discordjs/voice';
+import prism from 'prism-media';
 import type { AppDatabase } from '../db/repositories.js';
-import type { GuildPlayerSnapshot, LoopMode, Track } from '../types/music.js';
+import type { CacheEntry, GuildPlayerSnapshot, LoopMode, Track } from '../types/music.js';
 import { buildNormalizationFilter } from './audioFilters.js';
 import type { BinaryManager } from './binaryManager.js';
 import type { CacheManager } from './cacheManager.js';
 import { DefaultPlaylistSelector, defaultPlaylistTrackToTrack } from './defaultPlaylist.js';
 import { EmptyChannelController } from './emptyChannelController.js';
+import {
+  PCM_CHANNELS,
+  PCM_FRAME_BYTES,
+  PCM_SAMPLE_RATE,
+  PCM_SAMPLES_PER_FRAME,
+  PcmMixerStream,
+  type FadeCurve,
+} from './pcmMixer.js';
 import type { YtDlpService } from './ytdlp.js';
+
+const MANUAL_FADE_CAP_SEC = 1.5;
 
 export type StartDefaultPlaylistResult =
   | 'started'
@@ -39,11 +51,26 @@ export interface VoiceJoinTarget {
   humanCount: number;
 }
 
+interface ResolvedTrackInput {
+  inputSource: string;
+  isLocalFile: boolean;
+  cachedEntry: CacheEntry | null;
+}
+
+interface StartFadeOptions {
+  fadeInSec?: number;
+  fadeInCurve?: FadeCurve;
+  startPaused?: boolean;
+  expectedGen?: number;
+}
+
 export class GuildPlayer extends EventEmitter {
   private readonly audioPlayer: AudioPlayer;
   private connection: VoiceConnection | null = null;
   private currentResource: AudioResource | null = null;
-  private currentFfmpeg: ChildProcess | null = null;
+  private mixer: PcmMixerStream | null = null;
+  private opusEncoder: prism.opus.Encoder | null = null;
+  private activeDeckId: number | null = null;
 
   private voiceChannelId: string | null = null;
   private voiceChannelName: string | null = null;
@@ -57,6 +84,7 @@ export class GuildPlayer extends EventEmitter {
   private seekOffsetSec = 0;
   private playGeneration = 0;
   private suppressNextIdle = false;
+  private crossfadeInProgress = false;
 
   private readonly defaultSelector = new DefaultPlaylistSelector();
   private defaultPlaylistSuppressed = false;
@@ -108,6 +136,7 @@ export class GuildPlayer extends EventEmitter {
       {
         isPlaying: () => this.status === 'playing' || this.status === 'buffering',
         onPauseForEmpty: () => {
+          this.mixer?.pauseImmediate();
           this.audioPlayer.pause(true);
           if (this.currentTrack) {
             this.status = 'paused';
@@ -119,6 +148,14 @@ export class GuildPlayer extends EventEmitter {
           this.emitState();
         },
         onResumeOnRejoin: () => {
+          const s = this.db.getGuildSettings(this.guildId);
+          if (this.mixer) {
+            if (s.pauseFadeEnabled) {
+              this.mixer.fadeInFromPause(s.pauseFadeSec);
+            } else {
+              this.mixer.resumeImmediate();
+            }
+          }
           this.audioPlayer.unpause();
           if (this.currentTrack) {
             this.status = 'playing';
@@ -139,9 +176,10 @@ export class GuildPlayer extends EventEmitter {
     this.audioPlayer.on(AudioPlayerStatus.Playing, () => {
       this.consecutiveDefaultErrors = 0;
       if (this.emptyController.isPausedByEmptyChannel()) {
+        this.mixer?.pauseImmediate();
         this.audioPlayer.pause(true);
         this.status = 'paused';
-      } else {
+      } else if (this.status !== 'paused') {
         this.status = 'playing';
       }
       this.emitState();
@@ -159,8 +197,11 @@ export class GuildPlayer extends EventEmitter {
         this.suppressNextIdle = false;
         return;
       }
-      this.killFfmpeg();
-      void this.handleTrackFinished();
+      const hadTrack = Boolean(this.currentTrack);
+      this.destroyMixerSession();
+      if (hadTrack) {
+        void this.handleTrackFinished();
+      }
     });
 
     this.audioPlayer.on('error', (err) => {
@@ -168,7 +209,7 @@ export class GuildPlayer extends EventEmitter {
       if (this.currentTrack?.isDefaultPlaylist) {
         this.consecutiveDefaultErrors++;
       }
-      this.killFfmpeg();
+      this.destroyMixerSession();
       void this.handleTrackFinished();
     });
   }
@@ -195,7 +236,7 @@ export class GuildPlayer extends EventEmitter {
 
   getPositionSec(): number {
     if (!this.currentTrack) return 0;
-    const playedMs = this.currentResource?.playbackDuration ?? 0;
+    const playedMs = this.mixer?.getPrimaryPlayedMs() ?? 0;
     const pos = Math.floor(this.seekOffsetSec + playedMs / 1000);
     if (this.currentTrack.durationSec > 0) {
       return Math.min(this.currentTrack.durationSec, pos);
@@ -234,6 +275,11 @@ export class GuildPlayer extends EventEmitter {
       defaultPlaylistMode: settings.defaultPlaylistMode,
       defaultPlaylistCount,
       defaultPlaylistSuppressed: this.defaultPlaylistSuppressed,
+      pauseFadeEnabled: settings.pauseFadeEnabled,
+      pauseFadeSec: settings.pauseFadeSec,
+      trackFadeEnabled: settings.trackFadeEnabled,
+      trackFadeMode: settings.trackFadeMode,
+      trackFadeSec: settings.trackFadeSec,
       updatedAt: Date.now(),
     };
   }
@@ -246,6 +292,134 @@ export class GuildPlayer extends EventEmitter {
 
   private canAutoStartDefaultPlaylist(): boolean {
     return !this.defaultPlaylistSuppressed && this.hasEnabledDefaultPlaylist();
+  }
+
+  private hasNextTrack(): boolean {
+    if (this.loopMode === 'track' && this.currentTrack) return true;
+    if (this.queue.length > 0) return true;
+    if (this.loopMode === 'queue' && this.currentTrack && !this.currentTrack.isDefaultPlaylist) {
+      return true;
+    }
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (
+      !this.defaultPlaylistSuppressed &&
+      settings.defaultPlaylistEnabled &&
+      this.emptyController.getHumanCount() > 0
+    ) {
+      const count = this.db.countDefaultPlaylistTracks(this.guildId);
+      if (count > 0 && this.consecutiveDefaultErrors < Math.min(count, 5)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private getEffectiveTrackFadeSec(configuredSec: number, durationSec: number): number {
+    const base = Math.max(0.1, Math.min(15, configuredSec));
+    if (durationSec > 0) {
+      return Math.min(base, Math.max(0.2, durationSec * 0.4));
+    }
+    return base;
+  }
+
+  private getApproachingEndLeadSec(): number {
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (!settings.trackFadeEnabled || !this.currentTrack || this.status !== 'playing') {
+      return 0;
+    }
+    if (!this.hasNextTrack()) {
+      return 0;
+    }
+    return this.getEffectiveTrackFadeSec(settings.trackFadeSec, this.currentTrack.durationSec);
+  }
+
+  private ensureMixerSession(): PcmMixerStream {
+    if (this.mixer && !this.mixer.destroyed && this.currentResource) {
+      return this.mixer;
+    }
+
+    this.destroyMixerSession();
+
+    const mixer = new PcmMixerStream(this.volume / 100, {
+      getApproachingEndLeadSec: () => this.getApproachingEndLeadSec(),
+      onPrimaryApproachingEnd: (deckId, remainingSec) => {
+        void this.handlePrimaryApproachingEnd(deckId, remainingSec);
+      },
+      onPrimaryEnded: (deckId) => {
+        void this.handlePrimaryEnded(deckId);
+      },
+      onAllDecksIdle: () => {
+        this.handleAllDecksIdle();
+      },
+    });
+
+    const encoder = new prism.opus.Encoder({
+      rate: PCM_SAMPLE_RATE,
+      channels: PCM_CHANNELS,
+      frameSize: PCM_SAMPLES_PER_FRAME,
+      readableHighWaterMark: 2,
+      writableHighWaterMark: PCM_FRAME_BYTES,
+    } as ConstructorParameters<typeof prism.opus.Encoder>[0]);
+
+    mixer.on('error', (err) => {
+      console.warn(`[PcmMixer ${this.guildId}] stream error:`, err.message);
+    });
+    encoder.on('error', (err) => {
+      console.warn(`[OpusEncoder ${this.guildId}] stream error:`, err.message);
+    });
+
+    mixer.pipe(encoder);
+
+    const resource = createAudioResource(encoder, {
+      inputType: StreamType.Opus,
+      silencePaddingFrames: 5,
+    });
+
+    this.mixer = mixer;
+    this.opusEncoder = encoder;
+    this.currentResource = resource;
+    this.suppressNextIdle = false;
+    this.audioPlayer.play(resource);
+
+    return mixer;
+  }
+
+  private destroyMixerSession(): void {
+    this.activeDeckId = null;
+    this.crossfadeInProgress = false;
+
+    if (this.mixer) {
+      try {
+        this.mixer.unpipe();
+      } catch {
+        // ignore
+      }
+      try {
+        this.mixer.destroy();
+      } catch {
+        // ignore
+      }
+      this.mixer = null;
+    }
+    if (this.opusEncoder) {
+      try {
+        this.opusEncoder.destroy();
+      } catch {
+        // ignore
+      }
+      this.opusEncoder = null;
+    }
+    this.currentResource = null;
+  }
+
+  private handleAllDecksIdle(): void {
+    if (!this.currentTrack && this.status !== 'buffering') {
+      this.suppressNextIdle = true;
+      this.audioPlayer.stop(true);
+      this.destroyMixerSession();
+      this.status = 'idle';
+      this.emitState();
+    }
   }
 
   async join(target: VoiceJoinTarget): Promise<void> {
@@ -339,8 +513,7 @@ export class GuildPlayer extends EventEmitter {
     this.playGeneration++;
     this.suppressNextIdle = true;
     this.audioPlayer.stop(true);
-    this.killFfmpeg();
-    this.currentResource = null;
+    this.destroyMixerSession();
     this.pendingNextDefaultKey = null;
 
     if (clearQueue) {
@@ -428,14 +601,10 @@ export class GuildPlayer extends EventEmitter {
       this.currentTrack?.isDefaultPlaylist &&
       settings.defaultPlaylistInterruptOnRequest
     ) {
-      // Interrupt default playlist immediately when configured to prioritize user requests
-      this.playGeneration++;
-      this.suppressNextIdle = true;
-      this.audioPlayer.stop(true);
-      this.killFfmpeg();
-      this.currentResource = null;
-      this.pendingNextDefaultKey = null;
-      void this.playNext();
+      // Interrupt default playlist when configured to prioritize user requests
+      void this.transitionToNextManual(() => {
+        this.pendingNextDefaultKey = null;
+      });
     } else {
       this.emitState();
     }
@@ -443,30 +612,16 @@ export class GuildPlayer extends EventEmitter {
     return { added: accepted, rejectedCount };
   }
 
-  async playNext(): Promise<void> {
-    if (!this.connection) {
-      this.status = 'idle';
-      this.emitState();
-      return;
-    }
-
+  private consumeNextTrackForPlay(): Track | null {
     const next = this.queue.shift();
     if (next) {
       this.pendingNextDefaultKey = null;
-      this.currentTrack = next;
-      this.seekOffsetSec = 0;
-      this.persistQueue();
-
-      // Prioritize pre-caching upcoming 3 tracks right away
       if (this.queue.length > 0) {
         this.cache.schedulePreCache(this.queue.slice(0, 3), 2);
       }
-
-      await this.startStreamForCurrent(0);
-      return;
+      return next;
     }
 
-    // Queue is empty: fall back to guild default playlist if enabled, not suppressed, and humans present
     const settings = this.db.getGuildSettings(this.guildId);
     if (
       !this.defaultPlaylistSuppressed &&
@@ -478,16 +633,11 @@ export class GuildPlayer extends EventEmitter {
         const errorLimit = Math.min(defaultTracks.length, 5);
         if (this.consecutiveDefaultErrors >= errorLimit) {
           this.pendingNextDefaultKey = null;
-          this.currentTrack = null;
-          this.status = 'idle';
-          this.seekOffsetSec = 0;
-          this.persistQueue();
           this.emit('defaultPlaylistErrorLimit', {
             guildId: this.guildId,
             errorCount: this.consecutiveDefaultErrors,
           });
-          this.emitState();
-          return;
+          return null;
         }
 
         const picked = this.defaultSelector.consumeNext(
@@ -500,10 +650,6 @@ export class GuildPlayer extends EventEmitter {
           track.cacheState = cacheSt.state;
           track.cacheProgress = cacheSt.progress;
 
-          this.currentTrack = track;
-          this.seekOffsetSec = 0;
-          this.persistQueue();
-
           const upcoming = this.defaultSelector.peekNext(
             defaultTracks,
             settings.defaultPlaylistMode,
@@ -515,86 +661,158 @@ export class GuildPlayer extends EventEmitter {
             this.pendingNextDefaultKey = null;
           }
 
-          await this.startStreamForCurrent(0);
-          return;
+          return track;
         }
       }
     }
 
     this.pendingNextDefaultKey = null;
-    this.currentTrack = null;
-    this.status = 'idle';
-    this.seekOffsetSec = 0;
-    this.persistQueue();
-    this.emitState();
+    return null;
   }
 
-  private async startStreamForCurrent(seekSec: number): Promise<void> {
-    const track = this.currentTrack;
-    if (!track || !this.connection) return;
-
-    const gen = ++this.playGeneration;
-    this.status = 'buffering';
-    this.seekOffsetSec = Math.max(0, Math.floor(seekSec));
-    this.emitState();
-
-    // 1. Try local persistent cache first (or wait briefly if pre-caching is finishing)
-    let inputSource: string;
-    let isLocalFile = false;
-    let cachedEntry = this.cache.getCachedEntry(track.trackKey);
-
-    if (!cachedEntry) {
-      cachedEntry = await this.cache.ensureCached(track, 12_000);
+  private peekNextTrackCandidate(finished: Track): {
+    track: Track;
+    source: 'loop_track' | 'queue' | 'loop_queue_self' | 'default_playlist';
+  } | null {
+    if (this.loopMode === 'track') {
+      return { track: { ...finished }, source: 'loop_track' };
     }
-    if (gen !== this.playGeneration) return;
+    if (this.queue.length > 0) {
+      return { track: this.queue[0], source: 'queue' };
+    }
+    if (this.loopMode === 'queue' && !finished.isDefaultPlaylist) {
+      return { track: { ...finished }, source: 'loop_queue_self' };
+    }
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (
+      !this.defaultPlaylistSuppressed &&
+      settings.defaultPlaylistEnabled &&
+      this.emptyController.getHumanCount() > 0
+    ) {
+      const defaultTracks = this.db.listDefaultPlaylistTracks(this.guildId);
+      if (defaultTracks.length > 0) {
+        const errorLimit = Math.min(defaultTracks.length, 5);
+        if (this.consecutiveDefaultErrors < errorLimit) {
+          const upcoming = this.defaultSelector.peekNext(
+            defaultTracks,
+            settings.defaultPlaylistMode,
+          );
+          if (upcoming) {
+            const track = defaultPlaylistTrackToTrack(upcoming);
+            const cacheSt = this.cache.getTrackCacheStatus(track.trackKey);
+            track.cacheState = cacheSt.state;
+            track.cacheProgress = cacheSt.progress;
+            return { track, source: 'default_playlist' };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  async playNext(fadeOptions: StartFadeOptions = {}): Promise<void> {
+    if (!this.connection) {
+      this.status = 'idle';
+      this.emitState();
+      return;
+    }
+
+    const next = this.consumeNextTrackForPlay();
+    if (next) {
+      this.currentTrack = next;
+      this.seekOffsetSec = 0;
+      this.persistQueue();
+      await this.startStreamForCurrent(0, fadeOptions);
+      return;
+    }
+
+    this.pendingNextDefaultKey = null;
+    this.currentTrack = null;
+    this.seekOffsetSec = 0;
+    this.persistQueue();
+
+    if (this.mixer?.hasActiveAudio()) {
+      // Allow any fading-out decks (e.g. skip on last song) to complete their tail cleanly
+      this.mixer.setHoldOpenWhileBuffering(false);
+      this.emitState();
+    } else {
+      this.suppressNextIdle = true;
+      this.audioPlayer.stop(true);
+      this.destroyMixerSession();
+      this.status = 'idle';
+      this.emitState();
+    }
+  }
+
+  private async resolveTrackInput(
+    track: Track,
+    expectedGen: number,
+    cacheWaitMs = 12_000,
+  ): Promise<{ ok: true; data: ResolvedTrackInput } | { ok: false; cancelled: boolean; error?: string }> {
+    let cachedEntry = this.cache.getCachedEntry(track.trackKey);
+    if (!cachedEntry && cacheWaitMs > 0) {
+      cachedEntry = await this.cache.ensureCached(track, cacheWaitMs);
+    }
+    if (expectedGen !== this.playGeneration) {
+      return { ok: false, cancelled: true };
+    }
 
     if (cachedEntry) {
       this.cache.touchCachedEntry(track.trackKey);
-      inputSource = cachedEntry.filePath;
-      isLocalFile = true;
-    } else {
-      // Fallback to direct stream while background cache finishes downloading
-      try {
-        inputSource = await this.ytdlp.getDirectStreamUrl(track.url);
-      } catch (err) {
-        console.error(`[GuildPlayer ${this.guildId}] 無法播放 ${track.title}:`, (err as Error).message);
-        if (track.isDefaultPlaylist) {
-          this.consecutiveDefaultErrors++;
-        }
-        this.emit('trackError', { guildId: this.guildId, track, error: (err as Error).message });
-        if (gen === this.playGeneration) {
-          await this.playNext();
-        }
-        return;
-      }
+      return {
+        ok: true,
+        data: {
+          inputSource: cachedEntry.filePath,
+          isLocalFile: true,
+          cachedEntry,
+        },
+      };
     }
-    if (gen !== this.playGeneration) return;
 
-    // 2. Build FFmpeg pipeline with optional EBU R128 loudness normalization
+    try {
+      const inputSource = await this.ytdlp.getDirectStreamUrl(track.url);
+      if (expectedGen !== this.playGeneration) {
+        return { ok: false, cancelled: true };
+      }
+      return {
+        ok: true,
+        data: {
+          inputSource,
+          isLocalFile: false,
+          cachedEntry: null,
+        },
+      };
+    } catch (err) {
+      return { ok: false, cancelled: false, error: (err as Error).message };
+    }
+  }
+
+  private spawnFfmpegForInput(
+    resolved: ResolvedTrackInput,
+    seekSec: number,
+  ): { stdout: Readable; cleanup: () => void } {
     const settings = this.db.getGuildSettings(this.guildId);
     const normFilter = buildNormalizationFilter({
       enabled: settings.normalizeVolume,
       targetLufs: settings.normalizeTargetLufs,
-      loudness: cachedEntry?.loudness ?? null,
+      loudness: resolved.cachedEntry?.loudness ?? null,
     });
 
     const ffmpegArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
-    if (!isLocalFile) {
+    if (!resolved.isLocalFile) {
       ffmpegArgs.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
     }
-    if (this.seekOffsetSec > 0) {
-      ffmpegArgs.push('-ss', String(this.seekOffsetSec));
+    if (seekSec > 0) {
+      ffmpegArgs.push('-ss', String(seekSec));
     }
-    ffmpegArgs.push('-i', inputSource, '-vn');
+    ffmpegArgs.push('-i', resolved.inputSource, '-vn');
     if (normFilter) {
       ffmpegArgs.push('-af', normFilter);
     }
-    ffmpegArgs.push('-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1');
+    ffmpegArgs.push('-f', 's16le', '-ar', String(PCM_SAMPLE_RATE), '-ac', String(PCM_CHANNELS), 'pipe:1');
 
-    this.killFfmpeg();
     const ffmpegBin = this.binaries.resolveFfmpeg();
     const proc = spawn(ffmpegBin, ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-    this.currentFfmpeg = proc;
 
     proc.stderr.on('data', (chunk: Buffer) => {
       const msg = chunk.toString('utf8').trim();
@@ -603,37 +821,237 @@ export class GuildPlayer extends EventEmitter {
       }
     });
 
-    const resource = createAudioResource(proc.stdout, {
-      inputType: StreamType.Raw,
-      inlineVolume: true,
+    let killed = false;
+    const cleanup = () => {
+      if (killed) return;
+      killed = true;
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    };
+
+    return { stdout: proc.stdout, cleanup };
+  }
+
+  private attachResolvedTrackToMixer(
+    track: Track,
+    resolved: ResolvedTrackInput,
+    seekSec: number,
+    options: StartFadeOptions = {},
+  ): void {
+    const { stdout, cleanup } = this.spawnFfmpegForInput(resolved, seekSec);
+    const mixer = this.ensureMixerSession();
+
+    const shouldPauseImmediately =
+      Boolean(options.startPaused) || this.emptyController.getHumanCount() === 0;
+
+    if (shouldPauseImmediately) {
+      mixer.pauseImmediate();
+    } else if (mixer.getPauseState() !== 'playing') {
+      mixer.resumeImmediate();
+      this.audioPlayer.unpause();
+    }
+
+    const effectiveFadeInSec =
+      !shouldPauseImmediately && (options.fadeInSec ?? 0) > 0
+        ? this.getEffectiveTrackFadeSec(options.fadeInSec!, track.durationSec)
+        : 0;
+
+    this.activeDeckId = mixer.setPrimaryDeck({
+      stream: stdout,
+      durationSec: track.durationSec,
+      seekOffsetSec: seekSec,
+      fadeInSec: effectiveFadeInSec,
+      fadeInCurve: options.fadeInCurve ?? 'cosine',
+      cleanup,
     });
-    resource.volume?.setVolume(this.volume / 100);
-    this.currentResource = resource;
 
-    this.suppressNextIdle = false;
-    this.audioPlayer.play(resource);
-
-    // If channel is empty right now, immediately pause!
     if (this.emptyController.getHumanCount() === 0) {
       this.audioPlayer.pause(true);
       this.status = 'paused';
       this.emptyController.updateHumanCount(0);
+    } else if (options.startPaused) {
+      this.audioPlayer.pause(true);
+      this.status = 'paused';
     } else {
       this.status = 'playing';
     }
     this.emitState();
   }
 
-  private async handleTrackFinished(): Promise<void> {
+  private async startStreamForCurrent(
+    seekSec: number,
+    options: StartFadeOptions = {},
+  ): Promise<void> {
+    const track = this.currentTrack;
+    if (!track || !this.connection) return;
+
+    const gen = options.expectedGen ?? ++this.playGeneration;
+    this.seekOffsetSec = Math.max(0, Math.floor(seekSec));
+
+    if (!this.mixer?.hasActiveAudio()) {
+      this.status = 'buffering';
+    } else {
+      this.mixer.setHoldOpenWhileBuffering(true);
+    }
+    this.emitState();
+
+    const result = await this.resolveTrackInput(track, gen);
+    if (!result.ok) {
+      if (result.cancelled) return;
+      await this.handleTrackResolveFailure(track, gen, result.error ?? '未知播放錯誤');
+      return;
+    }
+
+    if (gen !== this.playGeneration) return;
+    this.attachResolvedTrackToMixer(track, result.data, this.seekOffsetSec, options);
+  }
+
+  private async handleTrackResolveFailure(
+    track: Track,
+    gen: number,
+    errorMessage: string,
+  ): Promise<void> {
+    console.error(`[GuildPlayer ${this.guildId}] 無法播放 ${track.title}:`, errorMessage);
+    if (track.isDefaultPlaylist) {
+      this.consecutiveDefaultErrors++;
+    }
+    this.emit('trackError', { guildId: this.guildId, track, error: errorMessage });
+    if (gen === this.playGeneration) {
+      await this.playNext();
+    }
+  }
+
+  private async handlePrimaryApproachingEnd(deckId: number, remainingSec: number): Promise<void> {
+    if (deckId !== this.activeDeckId || !this.currentTrack || this.status !== 'playing') return;
+    if (this.crossfadeInProgress) return;
+
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (!settings.trackFadeEnabled || !this.hasNextTrack()) return;
+
+    const effectiveFadeSec = this.getEffectiveTrackFadeSec(
+      settings.trackFadeSec,
+      this.currentTrack.durationSec,
+    );
+    const actualFadeOutSec = Math.min(effectiveFadeSec, Math.max(0.3, remainingSec));
+
+    if (settings.trackFadeMode === 'sequential') {
+      const gen = this.playGeneration;
+      this.mixer?.fadeOutPrimaryInPlace(actualFadeOutSec, () => {
+        if (gen !== this.playGeneration || deckId !== this.activeDeckId) return;
+        this.activeDeckId = null;
+        void this.handleTrackFinished({
+          fadeInSec: effectiveFadeSec,
+          fadeInCurve: 'cosine',
+        });
+      });
+      return;
+    }
+
+    await this.beginAutoCrossfade(deckId, effectiveFadeSec);
+  }
+
+  private async beginAutoCrossfade(fromDeckId: number, targetFadeSec: number): Promise<void> {
+    const finished = this.currentTrack;
+    if (!finished || !this.connection || !this.mixer) return;
+
+    const candidate = this.peekNextTrackCandidate(finished);
+    if (!candidate) return;
+
+    const gen = this.playGeneration;
+    this.crossfadeInProgress = true;
+
+    try {
+      // Wait briefly for cache if downloading, bounded so crossfade stays timely
+      const remainingBeforeResolve = this.mixer.getPrimaryRemainingSec() ?? targetFadeSec;
+      const cacheWaitMs = Math.max(300, Math.min(2000, Math.floor((remainingBeforeResolve * 1000) / 2)));
+
+      const resolved = await this.resolveTrackInput(candidate.track, gen, cacheWaitMs);
+      if (
+        !resolved.ok ||
+        gen !== this.playGeneration ||
+        this.activeDeckId !== fromDeckId ||
+        this.status !== 'playing' ||
+        !this.mixer
+      ) {
+        return;
+      }
+
+      // Commit transition atomically now that incoming stream source is ready
+      let nextTrack: Track | null = null;
+      if (candidate.source === 'loop_track') {
+        nextTrack = { ...finished };
+      } else {
+        this.pushHistory(finished);
+        if (this.loopMode === 'queue' && !finished.isDefaultPlaylist) {
+          this.queue.push({ ...finished });
+        }
+        nextTrack = this.consumeNextTrackForPlay();
+      }
+
+      if (!nextTrack) return;
+
+      const remainingNow = this.mixer.getPrimaryRemainingSec() ?? targetFadeSec;
+      const overlapSec = Math.max(0.3, Math.min(targetFadeSec, remainingNow));
+
+      const { stdout, cleanup } = this.spawnFfmpegForInput(resolved.data, 0);
+
+      this.mixer.demotePrimaryToFadeOut(overlapSec, 'equal_power_out');
+      this.currentTrack = nextTrack;
+      this.seekOffsetSec = 0;
+      this.persistQueue();
+
+      this.activeDeckId = this.mixer.setPrimaryDeck({
+        stream: stdout,
+        durationSec: nextTrack.durationSec,
+        seekOffsetSec: 0,
+        fadeInSec: overlapSec,
+        fadeInCurve: 'equal_power_in',
+        cleanup,
+      });
+
+      this.emitState();
+    } finally {
+      this.crossfadeInProgress = false;
+    }
+  }
+
+  private async handlePrimaryEnded(deckId: number): Promise<void> {
+    if (deckId !== this.activeDeckId) return;
+    this.activeDeckId = null;
+
+    const settings = this.db.getGuildSettings(this.guildId);
+    const fadeInOpts: StartFadeOptions =
+      settings.trackFadeEnabled && this.hasNextTrack()
+        ? {
+            fadeInSec: settings.trackFadeSec,
+            fadeInCurve: settings.trackFadeMode === 'crossfade' ? 'equal_power_in' : 'cosine',
+          }
+        : {};
+
+    await this.handleTrackFinished(fadeInOpts);
+  }
+
+  private async handleTrackFinished(fadeOptions: StartFadeOptions = {}): Promise<void> {
     const finished = this.currentTrack;
     if (!finished) {
-      this.status = 'idle';
+      if (!this.mixer?.hasActiveAudio()) {
+        this.status = 'idle';
+      }
       this.emitState();
       return;
     }
 
     if (this.loopMode === 'track') {
-      await this.startStreamForCurrent(0);
+      const effectiveFadeIn = fadeOptions.fadeInSec
+        ? this.getEffectiveTrackFadeSec(fadeOptions.fadeInSec, finished.durationSec)
+        : 0;
+      await this.startStreamForCurrent(0, {
+        ...fadeOptions,
+        fadeInSec: effectiveFadeIn,
+      });
       return;
     }
 
@@ -642,7 +1060,7 @@ export class GuildPlayer extends EventEmitter {
       this.queue.push({ ...finished, id: `${finished.id}` });
     }
 
-    await this.playNext();
+    await this.playNext(fadeOptions);
   }
 
   private pushHistory(track: Track): void {
@@ -652,11 +1070,120 @@ export class GuildPlayer extends EventEmitter {
     }
   }
 
-  pause(): boolean {
+  private async transitionToNextManual(prepareNextQueue: () => void): Promise<void> {
+    const settings = this.db.getGuildSettings(this.guildId);
+    const canFade =
+      settings.trackFadeEnabled &&
+      this.status === 'playing' &&
+      this.mixer !== null &&
+      this.activeDeckId !== null;
+
+    if (!canFade) {
+      this.playGeneration++;
+      this.crossfadeInProgress = false;
+      prepareNextQueue();
+      this.mixer?.clearAllDecks();
+      this.activeDeckId = null;
+      if (this.status === 'paused') {
+        this.mixer?.resumeImmediate();
+        this.audioPlayer.unpause();
+      }
+      await this.playNext();
+      return;
+    }
+
+    const gen = ++this.playGeneration;
+    this.crossfadeInProgress = false;
+    prepareNextQueue();
+
+    const manualFadeSec = Math.min(
+      this.getEffectiveTrackFadeSec(settings.trackFadeSec, this.currentTrack?.durationSec ?? 0),
+      MANUAL_FADE_CAP_SEC,
+    );
+
+    if (settings.trackFadeMode === 'crossfade') {
+      this.mixer!.demotePrimaryToFadeOut(manualFadeSec, 'equal_power_out');
+      this.activeDeckId = null;
+      await this.playNext({
+        fadeInSec: manualFadeSec,
+        fadeInCurve: 'equal_power_in',
+        expectedGen: gen,
+      });
+      return;
+    }
+
+    // Sequential mode: fade out current track while pre-resolving next track in parallel
+    const nextTrack = this.consumeNextTrackForPlay();
+    if (!nextTrack) {
+      this.currentTrack = null;
+      this.seekOffsetSec = 0;
+      this.persistQueue();
+      this.mixer!.demotePrimaryToFadeOut(manualFadeSec, 'cosine');
+      this.mixer!.setHoldOpenWhileBuffering(false);
+      this.activeDeckId = null;
+      this.emitState();
+      return;
+    }
+
+    const fadeDone = new Promise<void>((resolve) => {
+      const started = this.mixer?.fadeOutPrimaryInPlace(manualFadeSec, resolve);
+      if (!started) resolve();
+    });
+
+    this.currentTrack = nextTrack;
+    this.seekOffsetSec = 0;
+    this.persistQueue();
+    this.emitState();
+
+    const resolvedPromise = this.resolveTrackInput(nextTrack, gen);
+    const [, resolved] = await Promise.all([fadeDone, resolvedPromise]);
+    if (gen !== this.playGeneration) return;
+
+    if (!resolved.ok) {
+      if (!resolved.cancelled) {
+        await this.handleTrackResolveFailure(nextTrack, gen, resolved.error ?? '未知播放錯誤');
+      }
+      return;
+    }
+
+    const nextFadeInSec = Math.min(
+      this.getEffectiveTrackFadeSec(settings.trackFadeSec, nextTrack.durationSec),
+      MANUAL_FADE_CAP_SEC,
+    );
+    this.attachResolvedTrackToMixer(nextTrack, resolved.data, 0, {
+      fadeInSec: nextFadeInSec,
+      fadeInCurve: 'cosine',
+    });
+  }
+
+  pause(options: { immediate?: boolean } = {}): boolean {
     if (this.status !== 'playing' && this.status !== 'buffering') return false;
-    this.audioPlayer.pause(true);
+
+    const settings = this.db.getGuildSettings(this.guildId);
+    const shouldFade =
+      !options.immediate &&
+      settings.pauseFadeEnabled &&
+      this.status === 'playing' &&
+      this.mixer !== null &&
+      this.mixer.hasActiveAudio();
+
+    if (!shouldFade) {
+      this.mixer?.pauseImmediate();
+      this.audioPlayer.pause(true);
+      this.status = 'paused';
+      this.emitState();
+      return true;
+    }
+
     this.status = 'paused';
     this.emitState();
+
+    const gen = this.playGeneration;
+    this.mixer!.fadeOutForPause(settings.pauseFadeSec, () => {
+      if (this.status === 'paused' && gen === this.playGeneration) {
+        this.audioPlayer.pause(true);
+      }
+    });
     return true;
   }
 
@@ -670,7 +1197,16 @@ export class GuildPlayer extends EventEmitter {
       }
       return false;
     }
+
     this.emptyController.onManualResume();
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (this.mixer) {
+      if (settings.pauseFadeEnabled) {
+        this.mixer.fadeInFromPause(settings.pauseFadeSec);
+      } else {
+        this.mixer.resumeImmediate();
+      }
+    }
     this.audioPlayer.unpause();
     this.status = 'playing';
     this.emitState();
@@ -722,19 +1258,16 @@ export class GuildPlayer extends EventEmitter {
   async skip(count = 1): Promise<Track | null> {
     if (!this.currentTrack) return null;
     const skipped = this.currentTrack;
-    this.pushHistory(skipped);
 
-    const extraSkip = Math.max(0, Math.floor(count) - 1);
-    if (extraSkip > 0) {
-      const removed = this.queue.splice(0, extraSkip);
-      for (const r of removed) this.pushHistory(r);
-    }
+    await this.transitionToNextManual(() => {
+      this.pushHistory(skipped);
+      const extraSkip = Math.max(0, Math.floor(count) - 1);
+      if (extraSkip > 0) {
+        const removed = this.queue.splice(0, extraSkip);
+        for (const r of removed) this.pushHistory(r);
+      }
+    });
 
-    this.playGeneration++;
-    this.suppressNextIdle = true;
-    this.audioPlayer.stop(true);
-    this.killFfmpeg();
-    await this.playNext();
     return skipped;
   }
 
@@ -754,16 +1287,14 @@ export class GuildPlayer extends EventEmitter {
       return null;
     }
 
-    if (this.currentTrack && !this.currentTrack.isDefaultPlaylist) {
-      this.queue.unshift(this.currentTrack);
-    }
-    this.queue.unshift(prev);
+    const current = this.currentTrack;
+    await this.transitionToNextManual(() => {
+      if (current && !current.isDefaultPlaylist) {
+        this.queue.unshift(current);
+      }
+      this.queue.unshift(prev);
+    });
 
-    this.playGeneration++;
-    this.suppressNextIdle = true;
-    this.audioPlayer.stop(true);
-    this.killFfmpeg();
-    await this.playNext();
     return prev;
   }
 
@@ -773,8 +1304,7 @@ export class GuildPlayer extends EventEmitter {
     this.defaultPlaylistSuppressed = true;
     this.pendingNextDefaultKey = null;
     this.audioPlayer.stop(true);
-    this.killFfmpeg();
-    this.currentResource = null;
+    this.destroyMixerSession();
     this.currentTrack = null;
     this.queue = [];
     this.status = 'idle';
@@ -792,13 +1322,11 @@ export class GuildPlayer extends EventEmitter {
         : Math.floor(seconds),
     );
     const wasPaused = this.status === 'paused';
-    this.suppressNextIdle = true;
-    this.audioPlayer.stop(true);
-    this.killFfmpeg();
-    await this.startStreamForCurrent(target);
-    if (wasPaused) {
-      this.pause();
-    }
+    this.playGeneration++;
+    this.crossfadeInProgress = false;
+    this.mixer?.clearAllDecks();
+    this.activeDeckId = null;
+    await this.startStreamForCurrent(target, { startPaused: wasPaused });
     return true;
   }
 
@@ -818,7 +1346,7 @@ export class GuildPlayer extends EventEmitter {
   setVolume(vol: number): number {
     const clamped = Math.max(0, Math.min(150, Math.round(vol)));
     this.volume = clamped;
-    this.currentResource?.volume?.setVolume(clamped / 100);
+    this.mixer?.setMasterVolume(clamped / 100);
     this.persistQueue();
     this.emitState();
     return clamped;
@@ -957,17 +1485,6 @@ export class GuildPlayer extends EventEmitter {
   dispose(): void {
     this.emptyController.dispose();
     this.disconnect(false);
-  }
-
-  private killFfmpeg(): void {
-    if (this.currentFfmpeg) {
-      try {
-        this.currentFfmpeg.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-      this.currentFfmpeg = null;
-    }
   }
 
   private persistQueue(): void {

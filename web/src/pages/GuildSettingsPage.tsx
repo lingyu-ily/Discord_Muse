@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ListMusic, Save, Send, SlidersHorizontal, Tv, Volume2, Clock, Radio } from 'lucide-react';
+import { AudioLines, ListMusic, Save, Send, SlidersHorizontal, Tv, Volume2, Clock, Radio } from 'lucide-react';
 import { apiRequest } from '../api';
 import type {
   ActionReplyMode,
@@ -7,6 +7,7 @@ import type {
   DefaultPlaylistMode,
   GuildSettings,
   GuildSummary,
+  TrackFadeMode,
 } from '../types';
 
 interface GuildSettingsPageProps {
@@ -67,6 +68,11 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           defaultPlaylistEnabled: settings.defaultPlaylistEnabled,
           defaultPlaylistMode: settings.defaultPlaylistMode,
           defaultPlaylistInterruptOnRequest: settings.defaultPlaylistInterruptOnRequest,
+          pauseFadeEnabled: settings.pauseFadeEnabled,
+          pauseFadeSec: settings.pauseFadeSec,
+          trackFadeEnabled: settings.trackFadeEnabled,
+          trackFadeMode: settings.trackFadeMode,
+          trackFadeSec: settings.trackFadeSec,
         }),
       });
       setSettings(updated);
@@ -381,6 +387,137 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
                 className="h-5 w-5 accent-indigo-500 cursor-pointer"
               />
             </label>
+          </div>
+        </div>
+      </section>
+
+      {/* Fade & Track Transition Settings */}
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex items-center gap-2 text-cyan-400 font-semibold">
+          <AudioLines className="h-5 w-5" />
+          淡出淡入與接歌過渡設定
+        </div>
+
+        <div className="grid md:grid-cols-2 gap-4">
+          {/* Pause / Resume Fade */}
+          <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-4 space-y-3">
+            <label className="flex items-center justify-between cursor-pointer">
+              <div className="pr-3">
+                <div className="text-sm font-semibold text-white">暫停／繼續淡出淡入</div>
+                <div className="text-xs text-slate-400">
+                  暫停與恢復播放（含無人回房續播）時平滑調整音量，避免突兀斷音
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.pauseFadeEnabled}
+                onChange={(e) => update('pauseFadeEnabled', e.target.checked)}
+                className="h-5 w-5 accent-cyan-500 cursor-pointer"
+              />
+            </label>
+
+            <div className="pt-1">
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs text-slate-300 font-medium">暫停／繼續淡出淡入秒數</label>
+                <span className="text-sm font-mono font-bold text-cyan-300">
+                  {settings.pauseFadeSec.toFixed(1)} 秒
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.1}
+                max={5}
+                step={0.1}
+                disabled={!settings.pauseFadeEnabled}
+                value={settings.pauseFadeSec}
+                onChange={(e) => update('pauseFadeSec', Number(e.target.value))}
+                className="w-full accent-cyan-500 disabled:opacity-40 cursor-pointer"
+              />
+              <div className="flex gap-2 mt-2.5">
+                {[0.5, 0.8, 1.5].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    disabled={!settings.pauseFadeEnabled}
+                    onClick={() => update('pauseFadeSec', sec)}
+                    className={`flex-1 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer disabled:opacity-40 ${
+                      settings.pauseFadeSec === sec
+                        ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Track-to-Track Transition Fade */}
+          <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-4 space-y-3">
+            <label className="flex items-center justify-between cursor-pointer">
+              <div className="pr-3">
+                <div className="text-sm font-semibold text-white">接下一首歌淡出淡入</div>
+                <div className="text-xs text-slate-400">
+                  自然播完與手動切歌時平滑過渡（手動切歌淡出淡入上限 1.5 秒以維持反應速度）
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.trackFadeEnabled}
+                onChange={(e) => update('trackFadeEnabled', e.target.checked)}
+                className="h-5 w-5 accent-cyan-500 cursor-pointer"
+              />
+            </label>
+
+            <div>
+              <label className="block text-xs text-slate-400 mb-1.5">接歌過渡模式</label>
+              <select
+                disabled={!settings.trackFadeEnabled}
+                value={settings.trackFadeMode}
+                onChange={(e) => update('trackFadeMode', e.target.value as TrackFadeMode)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-sm text-white disabled:opacity-40"
+              >
+                <option value="sequential">依序淡出再淡入（上一首淡出至靜音後，下一首淡入）</option>
+                <option value="crossfade">重疊交錯混音 Crossfade（上一首淡出同時下一首同步淡入）</option>
+              </select>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs text-slate-300 font-medium">接歌淡出淡入秒數</label>
+                <span className="text-sm font-mono font-bold text-cyan-300">
+                  {settings.trackFadeSec.toFixed(1)} 秒
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.5}
+                max={15}
+                step={0.5}
+                disabled={!settings.trackFadeEnabled}
+                value={settings.trackFadeSec}
+                onChange={(e) => update('trackFadeSec', Number(e.target.value))}
+                className="w-full accent-cyan-500 disabled:opacity-40 cursor-pointer"
+              />
+              <div className="flex gap-2 mt-2.5">
+                {[2, 3, 5].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    disabled={!settings.trackFadeEnabled}
+                    onClick={() => update('trackFadeSec', sec)}
+                    className={`flex-1 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer disabled:opacity-40 ${
+                      settings.trackFadeSec === sec
+                        ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
       </section>

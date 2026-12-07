@@ -96,6 +96,11 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
         defaultPlaylistEnabled: true,
         defaultPlaylistMode: 'sequential',
         defaultPlaylistInterruptOnRequest: false,
+        pauseFadeEnabled: true,
+        pauseFadeSec: 1.2,
+        trackFadeEnabled: true,
+        trackFadeMode: 'crossfade',
+        trackFadeSec: 4.5,
       }),
     });
     assert.equal(putGuild.status, 200);
@@ -109,6 +114,25 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
     assert.equal(guildSettings.defaultPlaylistEnabled, true);
     assert.equal(guildSettings.defaultPlaylistMode, 'sequential');
     assert.equal(guildSettings.defaultPlaylistInterruptOnRequest, false);
+    assert.equal(guildSettings.pauseFadeEnabled, true);
+    assert.equal(guildSettings.pauseFadeSec, 1.2);
+    assert.equal(guildSettings.trackFadeEnabled, true);
+    assert.equal(guildSettings.trackFadeMode, 'crossfade');
+    assert.equal(guildSettings.trackFadeSec, 4.5);
+
+    // 5b. Reject out-of-range fade settings
+    const badFade = await fetch(`${baseUrl}/api/guilds/guild-1/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: setCookie.split(';')[0],
+      },
+      body: JSON.stringify({
+        pauseFadeSec: 20,
+        trackFadeSec: 0.1,
+      }),
+    });
+    assert.equal(badFade.status, 400);
 
     // 6. Bearer token also authorizes global RPC settings update
     const putGlobal = await fetch(`${baseUrl}/api/global/settings`, {

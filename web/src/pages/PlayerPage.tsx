@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  AudioLines,
   CheckSquare,
   ClipboardPaste,
   Clock,
@@ -110,6 +111,26 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
         !state.normalizeVolume
           ? `已開啟標準化音量 (${state.normalizeTargetLufs} LUFS)`
           : '已關閉標準化音量',
+        'success',
+      );
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
+  const handleToggleTrackFade = async () => {
+    if (!state) return;
+    try {
+      const nextEnabled = !state.trackFadeEnabled;
+      await apiRequest(`/api/guilds/${guild.id}/settings`, {
+        method: 'PUT',
+        body: JSON.stringify({ trackFadeEnabled: nextEnabled }),
+      });
+      const modeLabel = state.trackFadeMode === 'crossfade' ? 'Crossfade' : '依序淡出淡入';
+      onNotify(
+        nextEnabled
+          ? `已開啟接歌過渡（${modeLabel} ${state.trackFadeSec}s）`
+          : '已關閉接歌淡出淡入',
         'success',
       );
     } catch (err) {
@@ -525,6 +546,23 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
                 >
                   <SlidersHorizontal className="h-3 w-3" />
                   標準化音量：{state?.normalizeVolume ? `${state.normalizeTargetLufs} LUFS` : '關閉'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleToggleTrackFade()}
+                  title="點擊快速切換接歌淡出淡入"
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium border transition cursor-pointer ${
+                    state?.trackFadeEnabled
+                      ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30 hover:bg-cyan-500/25'
+                      : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  <AudioLines className="h-3 w-3" />
+                  接歌過渡：
+                  {state?.trackFadeEnabled
+                    ? `${state.trackFadeMode === 'crossfade' ? 'Crossfade' : '依序'} ${state.trackFadeSec}s`
+                    : '關閉'}
                 </button>
               </div>
 

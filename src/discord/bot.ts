@@ -35,6 +35,7 @@ import type {
   DefaultPlaylistMode,
   LoopMode,
   PlaylistEntry,
+  TrackFadeMode,
 } from '../types/music.js';
 import { formatBytes, formatDuration, parseTimeToSeconds, truncate } from '../utils/format.js';
 import { registerSlashCommands } from './deployCommands.js';
@@ -1693,6 +1694,51 @@ export class DiscordBot {
             'success',
           ),
         ),
+      );
+      return;
+    }
+
+    if (sub === 'fade') {
+      const patch: Record<string, unknown> = {};
+      const pauseFadeEnabled = interaction.options.getBoolean('pause_fade_enabled');
+      const pauseFadeSec = interaction.options.getNumber('pause_fade_sec');
+      const trackFadeEnabled = interaction.options.getBoolean('track_fade_enabled');
+      const trackFadeMode = interaction.options.getString('track_fade_mode') as TrackFadeMode | null;
+      const trackFadeSec = interaction.options.getNumber('track_fade_sec');
+
+      if (pauseFadeEnabled !== null) patch.pauseFadeEnabled = pauseFadeEnabled;
+      if (pauseFadeSec !== null) patch.pauseFadeSec = pauseFadeSec;
+      if (trackFadeEnabled !== null) patch.trackFadeEnabled = trackFadeEnabled;
+      if (trackFadeMode !== null) patch.trackFadeMode = trackFadeMode;
+      if (trackFadeSec !== null) patch.trackFadeSec = trackFadeSec;
+
+      if (Object.keys(patch).length === 0) {
+        const s = this.db.getGuildSettings(guildId);
+        const g = this.db.getGlobalSettings();
+        await interaction.reply(toEphemeralV2(buildSettingsViewPayload(s, g)));
+        return;
+      }
+
+      const updated = this.db.updateGuildSettings(guildId, patch);
+      player.onSettingsChanged(false);
+      this.panelManager.scheduleRefresh(guildId, 200);
+
+      const modeLabel = updated.trackFadeMode === 'crossfade' ? '重疊 Crossfade' : '依序淡出再淡入';
+      const summary = [
+        `暫停／繼續淡出淡入：${updated.pauseFadeEnabled ? `開啟 (${updated.pauseFadeSec} 秒)` : '關閉'}`,
+        `接歌淡出淡入：${updated.trackFadeEnabled ? `開啟 (${modeLabel} • ${updated.trackFadeSec} 秒)` : '關閉'}`,
+      ].join('｜');
+
+      await this.actionLogs.log({
+        guildId,
+        actorId: interaction.user.id,
+        actorName,
+        source: 'discord',
+        action: '更新淡出淡入設定',
+        details: summary,
+      });
+      await interaction.reply(
+        toEphemeralV2(buildV2NoticePayload(`✅ 已更新淡出淡入設定！\n${summary}`, 'success')),
       );
       return;
     }

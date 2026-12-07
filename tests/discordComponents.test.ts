@@ -296,10 +296,24 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
       settingsCheck.allText.includes('限制同語音頻道操作：**關閉**'),
       'Settings view should include requireSameVoiceChannel status',
     );
+    assert.ok(
+      settingsCheck.allText.includes('暫停／繼續淡出淡入：**開啟 (0.8 秒)**'),
+      'Settings view should include default pause fade status',
+    );
+    assert.ok(
+      settingsCheck.allText.includes('接歌淡出淡入：**關閉**'),
+      'Settings view should include default track fade status',
+    );
     const enabledSettingsCheck = assertValidV2Payload(
       toEphemeralV2(
         buildSettingsViewPayload(
-          { ...settings, requireSameVoiceChannel: true },
+          {
+            ...settings,
+            requireSameVoiceChannel: true,
+            trackFadeEnabled: true,
+            trackFadeMode: 'crossfade',
+            trackFadeSec: 4,
+          },
           globalSettings,
         ),
       ),
@@ -308,6 +322,10 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     assert.ok(
       enabledSettingsCheck.allText.includes('限制同語音頻道操作：**開啟**'),
       'Settings view should reflect enabled requireSameVoiceChannel status',
+    );
+    assert.ok(
+      enabledSettingsCheck.allText.includes('接歌淡出淡入：**開啟 (重疊 Crossfade • 4 秒)**'),
+      'Settings view should reflect enabled crossfade track transition status',
     );
     assert.ok(
       settingsCheck.allText.includes('預設播放清單設定'),

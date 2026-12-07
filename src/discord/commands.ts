@@ -236,6 +236,40 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
       )
       .addSubcommand((sub) =>
         sub
+          .setName('fade')
+          .setDescription('設定暫停／繼續與接下一首歌時的淡出淡入效果及秒數')
+          .addBooleanOption((opt) =>
+            opt.setName('pause_fade_enabled').setDescription('是否開啟暫停／繼續時的淡出淡入'),
+          )
+          .addNumberOption((opt) =>
+            opt
+              .setName('pause_fade_sec')
+              .setDescription('暫停／繼續淡出淡入秒數（0.1 - 5 秒，預設 0.8）')
+              .setMinValue(0.1)
+              .setMaxValue(5),
+          )
+          .addBooleanOption((opt) =>
+            opt.setName('track_fade_enabled').setDescription('是否開啟接下一首歌時的淡出淡入'),
+          )
+          .addStringOption((opt) =>
+            opt
+              .setName('track_fade_mode')
+              .setDescription('接下一首歌時的過渡模式')
+              .addChoices(
+                { name: '依序淡出再淡入 (sequential)', value: 'sequential' },
+                { name: '重疊交錯混音 (crossfade)', value: 'crossfade' },
+              ),
+          )
+          .addNumberOption((opt) =>
+            opt
+              .setName('track_fade_sec')
+              .setDescription('接下一首歌淡出淡入秒數（0.5 - 15 秒，預設 3）')
+              .setMinValue(0.5)
+              .setMaxValue(15),
+          ),
+      )
+      .addSubcommand((sub) =>
+        sub
           .setName('channels')
           .setDescription('設定操作紀錄回復模式、紀錄頻道與控制頻道直接貼連結點歌')
           .addStringOption((opt) =>
