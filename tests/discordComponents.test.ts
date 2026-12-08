@@ -153,6 +153,28 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     const globalSettings = db.getGlobalSettings();
     const player = players.getOrCreate(guildId);
 
+    for (const maxLen of [48, 55]) {
+      const beforeBracket = '歌'.repeat(maxLen - 3);
+      const beforeLive = '歌'.repeat(maxLen - 6);
+      const nested = '歌'.repeat(maxLen - 9);
+      const cases = [
+        { title: beforeBracket + ' [Live]', label: beforeBracket + '…' },
+        { title: beforeLive + ' [Live]', label: beforeLive + ' Liv…' },
+        { title: beforeLive + '[Live]', label: beforeLive + '\\[Live\\]' },
+        { title: nested + ' [a[b]cd]ef', label: nested + ' a\\[b\\]cd…' },
+        { title: 'Mix\\[Live]\\', label: String.raw`Mix\\\[Live\]` + '\\\\' },
+      ];
+      const queue = cases.map(({ title }, i) => ({ ...makeTrack(i), title }));
+      const snapshot = { ...player.getSnapshot(), queue };
+      const payload = maxLen === 48 ? renderPlayerPanel(snapshot, settings) : buildQueueViewPayload(snapshot);
+      const lines = assertValidV2Payload(payload).allText.split('\n');
+      for (const [i, { label }] of cases.entries()) {
+        const icon = maxLen === 48 ? '🎵' : '💾';
+        const expected = `\`${i + 1}.\` ${icon} [${label}](<${queue[i].url}>) \`[03:00]\``;
+        assert.ok(lines.includes(expected), `Missing queue row at title limit ${maxLen}: ${expected}`);
+      }
+    }
+
     // 1. Idle & disconnected control panel (no thumbnail -> no Section, shows join button)
     const idlePanel = renderPlayerPanel(player.getSnapshot(), settings, { isControlChannel: true });
     const idleCheck = assertValidV2Payload(idlePanel);

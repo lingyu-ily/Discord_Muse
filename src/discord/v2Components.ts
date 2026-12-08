@@ -57,9 +57,32 @@ export function isValidHttpUrl(url?: string | null): url is string {
 }
 
 export function formatMarkdownLink(label: string, url: string): string {
-  const safeLabel = label.replace(/\[/g, '\\[').replace(/\]/g, '\\]');
+  const safeLabel = label.replace(/[\\\[\]]/g, '\\$&');
   if (!isValidHttpUrl(url)) return safeLabel;
   return `[${safeLabel}](<${url}>)`;
+}
+
+export function formatQueueTrackLink(title: string, url: string, maxLen: number): string {
+  if (title.length <= maxLen) return formatMarkdownLink(title, url);
+
+  const cut = maxLen - 1; // Reserve the last character for the ellipsis.
+  let visible = title.slice(0, cut);
+  const openings: number[] = [];
+  for (let i = 0; i < title.length; i++) {
+    if (i >= cut && openings.length === 0) break;
+    if (title[i] === '[') {
+      openings.push(i);
+    } else if (title[i] === ']') {
+      const opening = openings.pop();
+      if (opening !== undefined && opening < cut && i >= cut) {
+        // Crossing pairs close from right to left, so earlier indices stay valid.
+        visible = opening === visible.length - 1
+          ? visible.slice(0, opening).trimEnd()
+          : visible.slice(0, opening) + visible.slice(opening + 1);
+      }
+    }
+  }
+  return formatMarkdownLink(visible + '…', url);
 }
 
 export function createTextDisplay(content: string, maxLen = 3800): TextDisplayBuilder {

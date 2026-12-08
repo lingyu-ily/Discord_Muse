@@ -21,6 +21,7 @@ import {
   createDivider,
   createTextDisplay,
   formatMarkdownLink,
+  formatQueueTrackLink,
   toV2Payload,
   type V2MessagePayload,
 } from './v2Components.js';
@@ -39,7 +40,7 @@ export function buildQueueViewPayload(snap: GuildPlayerSnapshot): V2MessagePaylo
           .slice(0, 15)
           .map(
             (q, i) =>
-              `\`${i + 1}.\` ${q.cacheState === 'cached' ? '💾' : '🎵'} ${formatMarkdownLink(truncate(q.title, 55), q.url)} \`[${formatDuration(q.durationSec)}]\``,
+              `\`${i + 1}.\` ${q.cacheState === 'cached' ? '💾' : '🎵'} ${formatQueueTrackLink(q.title, q.url, 55)} \`[${formatDuration(q.durationSec)}]\``,
           )
           .join('\n') + (snap.queue.length > 15 ? `\n\n*...共 ${snap.queue.length} 首曲目*` : '');
 

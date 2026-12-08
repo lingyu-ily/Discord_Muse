@@ -13,6 +13,7 @@ import {
   createDivider,
   createTextDisplay,
   formatMarkdownLink,
+  formatQueueTrackLink,
   isValidHttpUrl,
   toV2Payload,
   type V2MessagePayload,
@@ -110,7 +111,7 @@ export function renderPlayerPanel(
           .slice(0, 5)
           .map(
             (q, idx) =>
-              `\`${idx + 1}.\` 🎵 ${formatMarkdownLink(truncate(q.title, 48), q.url)} \`[${formatDuration(q.durationSec)}]\``,
+              `\`${idx + 1}.\` 🎵 ${formatQueueTrackLink(q.title, q.url, 48)} \`[${formatDuration(q.durationSec)}]\``,
           )
           .join('\n') +
         (snap.queue.length > 5
