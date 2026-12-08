@@ -3,6 +3,7 @@ import {
   ActionRowBuilder,
   ChannelType,
   Client,
+  Events,
   GatewayIntentBits,
   GuildMember,
   MessageFlags,
@@ -224,7 +225,7 @@ export class DiscordBot {
   }
 
   private registerEventHandlers(): void {
-    this.client.once('ready', (c) => {
+    this.client.once(Events.ClientReady, (c) => {
       this.ready = true;
       console.log(`[Discord] 已登入為 ${c.user.tag}（服務 ${c.guilds.cache.size} 個伺服器）`);
       this.presenceManager.refreshAll();
