@@ -227,7 +227,7 @@ test('SQLite migration adds control_panel_remove_reactions with default true on 
   }
 });
 
-test('Notice timers start on delivery and target the actual private reply', async (t) => {
+test('Notice countdowns and deletions follow delivery time and actual reply visibility', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_500 });
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
@@ -262,6 +262,7 @@ test('Notice timers start on delivery and target the actual private reply', asyn
   // Defer locked the visibility to private even though the guild requests public feedback.
   await service.replyNotice(deferred, 'edited', undefined, 'channel_autodelete');
   await service.replyNotice({ ...deferred, editReply: async () => message(false) }, 'public edit');
+  await service.replyNotice({ ...first, ephemeral: false }, 'public persistent', undefined, 'channel');
   await service.replyNotice({ ...first, ephemeral: false }, 'public auto-delete', undefined, 'channel_autodelete');
 
   let deliver!: () => void;
@@ -273,6 +274,7 @@ test('Notice timers start on delivery and target the actual private reply', asyn
   assert.deepEqual(edits, [
     { target: '@original', content: ['first', '-# 自動刪除：<t:1800000003:R>'], color: V2_COLORS.warning },
     { target: '@original', content: ['edited', '-# 自動刪除：<t:1800000003:R>'], color: V2_COLORS.primary },
+    { target: '@original', content: ['public auto-delete', '-# 自動刪除：<t:1800000008:R>'], color: V2_COLORS.primary },
   ]);
   t.mock.timers.tick(1);
   assert.deepEqual(deleted, ['@original', '@original']);
@@ -288,7 +290,20 @@ test('Notice timers start on delivery and target the actual private reply', asyn
   assert.deepEqual(deleted.slice(2), ['followup-id']);
   t.mock.timers.tick(2000);
   assert.deepEqual(deleted.slice(2), ['followup-id', '@original']);
-  assert.equal(edits.length, 3);
+  assert.equal(edits.length, 4);
+
+  const publicDeferred = { ...deferred, editReply: async () => message(false) };
+  const publicFollowUp = { ...deferred, replied: true, followUp: async () => message(false) };
+  await service.replyNotice(publicDeferred, 'public deferred', undefined, 'channel_autodelete');
+  await service.replyNotice(publicFollowUp, 'public followup', undefined, 'channel_autodelete');
+  assert.deepEqual(edits.slice(4), [
+    { target: '@original', content: ['public deferred', '-# 自動刪除：<t:1800000016:R>'], color: V2_COLORS.primary },
+    { target: 'followup-id', content: ['public followup', '-# 自動刪除：<t:1800000016:R>'], color: V2_COLORS.primary },
+  ]);
+  t.mock.timers.tick(7999);
+  assert.equal(deleted.length, 4);
+  t.mock.timers.tick(1);
+  assert.deepEqual(deleted.slice(4), ['@original', 'followup-id']);
 });
 
 test('Slash settings and picker navigation keep views open until a private result is delivered', async (t) => {

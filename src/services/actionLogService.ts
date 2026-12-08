@@ -94,11 +94,9 @@ export class ActionLogService extends EventEmitter {
       void interaction.webhook.deleteMessage(target).catch(() => undefined);
     }, deleteAtMs - Date.now()).unref?.();
 
-    if (ephemeral) {
-      const timestamp = Math.floor(deleteAtMs / 1000);
-      notice.components[0].addTextDisplayComponents(createTextDisplay(`-# 自動刪除：<t:${timestamp}:R>`));
-      void interaction.webhook.editMessage(target, notice).catch(() => undefined);
-    }
+    const timestamp = Math.floor(deleteAtMs / 1000);
+    notice.components[0].addTextDisplayComponents(createTextDisplay(`-# 自動刪除：<t:${timestamp}:R>`));
+    void interaction.webhook.editMessage(target, notice).catch(() => undefined);
   }
 
   async replyNotice(
