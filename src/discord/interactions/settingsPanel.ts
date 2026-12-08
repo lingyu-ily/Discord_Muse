@@ -155,7 +155,7 @@ export function buildEphemeralSettingsPayload(
       new ButtonBuilder()
         .setCustomId('cfg:web_link')
         .setEmoji('🌐')
-        .setLabel(webLink ? '重新產生網頁連結' : `產生限時網頁連結 (${settings.webAccessTtlMin}分)`)
+        .setLabel(webLink ? '重新產生後台連結' : `產生後台連結 (${settings.webAccessTtlMin}分)`)
         .setStyle(ButtonStyle.Primary),
     );
     if (webLink) {
