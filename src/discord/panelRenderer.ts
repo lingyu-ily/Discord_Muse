@@ -199,11 +199,10 @@ export function renderPlayerPanel(
       .setLabel('+10%')
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
-      .setCustomId('player:shuffle')
-      .setEmoji('🔀')
-      .setLabel('打亂')
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(snap.queue.length < 2),
+      .setCustomId('player:settings')
+      .setEmoji('⚙️')
+      .setLabel('設定')
+      .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId('player:manage_queue')
       .setEmoji('🗂️')
@@ -218,8 +217,8 @@ export function renderPlayerPanel(
 
   const footerText =
     options.isControlChannel && settings.controlChannelDirectRequest
-      ? '💡 直接在此頻道輸入欄貼上連結或歌名即可點歌'
-      : '💡 點擊「管理佇列」可開啟移除選單 • 支援合輯選單';
+      ? '💡 直接在此頻道輸入欄貼上連結或歌名即可點歌 • 點擊「設定」快速調整播放選項'
+      : '💡 點擊「設定」調整播放選項 • 「管理佇列」可打亂或移除曲目';
   const updatedUnix = Math.floor(Date.now() / 1000);
 
   const actionRows = joinRow ? [joinRow, row1, row2] : [row1, row2];

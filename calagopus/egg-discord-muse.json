@@ -80,6 +80,16 @@
       "field_type": "text"
     },
     {
+      "name": "Web Public URL (Optional)",
+      "description": "選填：網頁控制台對外公開網址（例如 https://muse.example.com），供 Discord 設定面板產生限時網頁登入連結使用。",
+      "env_variable": "WEB_PUBLIC_URL",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
       "name": "Cache Max Size (MB)",
       "description": "持久化音樂預先緩存磁碟容量上限（超過時自動以 LRU 淘汰未在佇列中的舊檔）。",
       "env_variable": "CACHE_MAX_SIZE_MB",

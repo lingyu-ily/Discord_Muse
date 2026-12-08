@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { GatewayIntentBits, MessageFlags, Partials } from 'discord.js';
+import { GatewayIntentBits, MessageFlags, Partials, PermissionFlagsBits } from 'discord.js';
 import { BinaryManager } from '../src/audio/binaryManager.js';
 import { CacheManager } from '../src/audio/cacheManager.js';
 import { PlayerManager } from '../src/audio/playerManager.js';
@@ -205,6 +205,9 @@ test('SQLite migration adds control_panel_remove_reactions with default true on 
       assert.equal(migrated.ephemeralDeleteSec, 10);
       assert.equal(migrated.controlPanelRemoveReactions, true);
       assert.equal(migrated.requireSameVoiceChannel, false);
+      assert.equal(migrated.webAccessRoleId, null);
+      assert.equal(migrated.webAccessTtlMin, 30);
+      assert.equal(db.getGlobalSettings().webPublicUrl, '');
 
       const disabled = db.updateGuildSettings('g-legacy', {
         controlPanelRemoveReactions: false,
@@ -1138,6 +1141,164 @@ test('Per-guild requireSameVoiceChannel enforces same voice channel across butto
     });
     await (bot as any).handleInteraction(playDisconnectedNoVc.interaction);
     assert.ok(extractPayloadText(playDisconnectedNoVc.edits[0]).includes('請先加入一個語音頻道'));
+  } finally {
+    cleanup();
+  }
+});
+
+test('Discord quick settings panel toggles follow playback access and gate time-limited web links by role', async () => {
+  const harness = createTestHarness();
+  const { db, players, bot, cleanup } = harness;
+
+  try {
+    const guildId = 'g-quick-settings';
+    const player = players.getOrCreate(guildId);
+    let connectedChannelId: string | null = 'vc-1';
+    const onSettingsChangedCalls: boolean[] = [];
+    (player as any).getVoiceChannelId = () => connectedChannelId;
+    (player as any).onSettingsChanged = (normChanged: boolean) => {
+      onSettingsChangedCalls.push(normChanged);
+    };
+
+    const extractPayloadText = (payload: any): string => {
+      const json = payload.components[0].toJSON();
+      return (json.components ?? []).map((c: any) => c.content ?? '').join('\n');
+    };
+
+    const collectButtons = (payload: any): Array<{ custom_id?: string; url?: string; style?: number }> => {
+      const json = payload.components[0].toJSON();
+      const buttons: Array<{ custom_id?: string; url?: string; style?: number }> = [];
+      for (const child of json.components ?? []) {
+        for (const sub of child.components ?? []) {
+          if (sub.type === 2) buttons.push(sub);
+        }
+      }
+      return buttons;
+    };
+
+    const makeButton = (
+      customId: string,
+      opts: { roles?: string[]; isAdmin?: boolean; voiceChannelId?: string | null } = {},
+    ) => {
+      const replies: any[] = [];
+      const updates: any[] = [];
+      const roleSet = new Set(opts.roles ?? []);
+      const interaction: any = {
+        customId,
+        guildId,
+        channelId: 'ch-ctrl',
+        user: { id: 'user-42', username: 'bob' },
+        member: {
+          displayName: 'Bob',
+          guild: { id: guildId },
+          voice: { channel: opts.voiceChannelId ? { id: opts.voiceChannelId } : null },
+          permissions: {
+            has: (perm: bigint) =>
+              Boolean(opts.isAdmin) &&
+              (perm === PermissionFlagsBits.ManageGuild || perm === PermissionFlagsBits.Administrator),
+          },
+          roles: { cache: { has: (roleId: string) => roleSet.has(roleId) } },
+        },
+        isChatInputCommand: () => false,
+        isButton: () => true,
+        isStringSelectMenu: () => false,
+        isModalSubmit: () => false,
+        isRepliable: () => true,
+        reply: async (payload: any) => {
+          replies.push(payload);
+          return payload;
+        },
+        update: async (payload: any) => {
+          updates.push(payload);
+          return payload;
+        },
+      };
+      return { interaction, replies, updates };
+    };
+
+    db.updateGuildSettings(guildId, {
+      djRoleId: 'role-dj',
+      webAccessRoleId: 'role-web',
+      webAccessTtlMin: 45,
+      requireSameVoiceChannel: true,
+    });
+
+    // 1. Opening player:settings as normal user hides cfg:web_link
+    const openNormal = makeButton('player:settings', { roles: [], voiceChannelId: 'vc-1' });
+    await (bot as any).handleInteraction(openNormal.interaction);
+    assert.equal(openNormal.replies.length, 1);
+    assert.ok(openNormal.replies[0].flags.includes(MessageFlags.Ephemeral));
+    assert.equal(
+      collectButtons(openNormal.replies[0]).some((b) => b.custom_id === 'cfg:web_link'),
+      false,
+    );
+
+    // 2. Toggle denied when missing DJ role or not in same voice channel
+    const toggleNoDj = makeButton('cfg:toggle:normalizeVolume', { roles: [], voiceChannelId: 'vc-1' });
+    await (bot as any).handleInteraction(toggleNoDj.interaction);
+    assert.equal(toggleNoDj.updates.length, 0);
+    assert.ok(extractPayloadText(toggleNoDj.replies[0]).includes('<@&role-dj>'));
+
+    const toggleWrongVc = makeButton('cfg:toggle:normalizeVolume', { roles: ['role-dj'], voiceChannelId: 'vc-2' });
+    await (bot as any).handleInteraction(toggleWrongVc.interaction);
+    assert.equal(toggleWrongVc.updates.length, 0);
+    assert.ok(extractPayloadText(toggleWrongVc.replies[0]).includes('<#vc-1>'));
+
+    // 3. Toggle succeeds with DJ role in same voice channel across all 6 settings
+    const keys = [
+      'normalizeVolume',
+      'pauseFadeEnabled',
+      'trackFadeEnabled',
+      'autoResumeOnRejoin',
+      'defaultPlaylistEnabled',
+      'defaultPlaylistInterruptOnRequest',
+    ] as const;
+    for (const key of keys) {
+      const before = db.getGuildSettings(guildId)[key];
+      const toggleOk = makeButton(`cfg:toggle:${key}`, { roles: ['role-dj'], voiceChannelId: 'vc-1' });
+      await (bot as any).handleInteraction(toggleOk.interaction);
+      assert.equal(toggleOk.updates.length, 1, `Expected update for ${key}`);
+      assert.equal(db.getGuildSettings(guildId)[key], !before, `Expected ${key} to flip`);
+    }
+    assert.equal(onSettingsChangedCalls[0], true, 'normalizeVolume toggle should trigger audio pipeline reload');
+    assert.deepEqual(onSettingsChangedCalls.slice(1), [false, false, false, false, false]);
+
+    // 4. Direct click on cfg:web_link denied for non-eligible member
+    const webDenied = makeButton('cfg:web_link', { roles: ['role-dj'], voiceChannelId: 'vc-1' });
+    await (bot as any).handleInteraction(webDenied.interaction);
+    assert.equal(webDenied.updates.length, 0);
+    assert.ok(extractPayloadText(webDenied.replies[0]).includes('<@&role-web>'));
+
+    // 5. Member with webAccessRoleId sees cfg:web_link; missing webPublicUrl yields clear warning
+    const openWebUser = makeButton('player:settings', { roles: ['role-web'] });
+    await (bot as any).handleInteraction(openWebUser.interaction);
+    assert.equal(
+      collectButtons(openWebUser.replies[0]).some((b) => b.custom_id === 'cfg:web_link'),
+      true,
+    );
+
+    const webNoUrl = makeButton('cfg:web_link', { roles: ['role-web'] });
+    await (bot as any).handleInteraction(webNoUrl.interaction);
+    assert.equal(webNoUrl.updates.length, 1);
+    assert.ok(extractPayloadText(webNoUrl.updates[0]).includes('WEB_PUBLIC_URL'));
+
+    // 6. Configure webPublicUrl -> generates Link button with signed /api/auth/magic URL
+    db.updateGlobalSettings({ webPublicUrl: 'https://muse.example.com/' });
+    const webOk = makeButton('cfg:web_link', { roles: ['role-web'] });
+    await (bot as any).handleInteraction(webOk.interaction);
+    assert.equal(webOk.updates.length, 1);
+    const linkBtn = collectButtons(webOk.updates[0]).find((b) => typeof b.url === 'string');
+    assert.ok(linkBtn?.url?.startsWith('https://muse.example.com/api/auth/magic?token='));
+
+    // 7. ManageGuild admin can also generate link without holding webAccessRoleId
+    const webAdminOk = makeButton('cfg:web_link', { roles: [], isAdmin: true });
+    await (bot as any).handleInteraction(webAdminOk.interaction);
+    assert.equal(webAdminOk.updates.length, 1);
+    assert.ok(
+      collectButtons(webAdminOk.updates[0]).some(
+        (b) => typeof b.url === 'string' && b.url.startsWith('https://muse.example.com/api/auth/magic?token='),
+      ),
+    );
   } finally {
     cleanup();
   }

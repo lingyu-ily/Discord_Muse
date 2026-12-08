@@ -50,6 +50,10 @@ import {
   handleQueueManagerInteraction,
   openEphemeralQueueManager,
 } from './interactions/queueManager.js';
+import {
+  handleSettingsPanelInteraction,
+  openEphemeralSettingsPanel,
+} from './interactions/settingsPanel.js';
 import type { ControlPanelManager } from './panelManager.js';
 import { renderPlayerPanel } from './panelRenderer.js';
 import type { PresenceManager } from './presenceManager.js';
@@ -381,6 +385,23 @@ export class DiscordBot {
     );
   }
 
+  private checkWebAccessPermission(member: GuildMember, guildId: string): string | null {
+    if (
+      member.permissions?.has(PermissionFlagsBits.ManageGuild) ||
+      member.permissions?.has(PermissionFlagsBits.Administrator)
+    ) {
+      return null;
+    }
+    const settings = this.db.getGuildSettings(guildId);
+    if (settings.webAccessRoleId && member.roles?.cache?.has(settings.webAccessRoleId)) {
+      return null;
+    }
+    if (settings.webAccessRoleId) {
+      return `⚠️ 只有擁有 <@&${settings.webAccessRoleId}> 身分組或管理伺服器權限的成員才能取得限時網頁連結。`;
+    }
+    return '⚠️ 本伺服器尚未設定限時網頁存取身分組，目前僅限管理員取得限時網頁連結。';
+  }
+
   private async ensureUserVoiceAndJoin(member: GuildMember, guildId: string): Promise<VoiceBasedChannel> {
     const voiceChannel = member.voice.channel;
     if (!voiceChannel) {
@@ -570,6 +591,25 @@ export class DiscordBot {
       }
       if (interaction.isButton()) {
         if (
+          await handleSettingsPanelInteraction(interaction, {
+            config: this.config,
+            db: this.db,
+            players: this.players,
+            actionLogs: this.actionLogs,
+            panelManager: this.panelManager,
+            checkPlaybackAccess: (inter) =>
+              inter.guildId && inter.member
+                ? this.checkPlaybackControlAccess(inter.member as GuildMember, inter.guildId)
+                : null,
+            checkWebAccess: (inter) =>
+              inter.guildId && inter.member
+                ? this.checkWebAccessPermission(inter.member as GuildMember, inter.guildId)
+                : '⚠️ 無法驗證伺服器身分組權限。',
+          })
+        ) {
+          return;
+        }
+        if (
           await handleQueueManagerInteraction(interaction, this.players, this.actionLogs, (inter) =>
             inter.guildId && inter.member
               ? this.checkPlaybackControlAccess(inter.member as GuildMember, inter.guildId)
@@ -758,6 +798,17 @@ export class DiscordBot {
 
     if (action === 'manage_queue') {
       await openEphemeralQueueManager(interaction, this.players);
+      return;
+    }
+
+    if (action === 'settings') {
+      await openEphemeralSettingsPanel(interaction, {
+        db: this.db,
+        checkWebAccess: (inter) =>
+          inter.guildId && inter.member
+            ? this.checkWebAccessPermission(inter.member as GuildMember, inter.guildId)
+            : '⚠️ 無法驗證伺服器身分組權限。',
+      });
       return;
     }
 
@@ -1746,6 +1797,37 @@ export class DiscordBot {
         details: JSON.stringify({ ...guildPatch, botPresence }),
       });
       await this.actionLogs.replyNotice(interaction, '✅ 已更新 RPC 播放狀態顯示設定！', 'success');
+      return;
+    }
+
+    if (sub === 'web') {
+      const role = interaction.options.getRole('web_access_role');
+      const clearRole = interaction.options.getBoolean('clear_web_access_role');
+      const ttlMinutes = interaction.options.getInteger('ttl_minutes');
+
+      const patch: Record<string, unknown> = {};
+      if (role) patch.webAccessRoleId = role.id;
+      if (clearRole) patch.webAccessRoleId = null;
+      if (ttlMinutes !== null) patch.webAccessTtlMin = ttlMinutes;
+
+      if (Object.keys(patch).length === 0) {
+        const s = this.db.getGuildSettings(guildId);
+        const g = this.db.getGlobalSettings();
+        await interaction.reply(toEphemeralV2(buildSettingsViewPayload(s, g)));
+        return;
+      }
+
+      const updated = this.db.updateGuildSettings(guildId, patch);
+      const summary = `限時網頁存取身分組：${updated.webAccessRoleId ? `<@&${updated.webAccessRoleId}>` : '僅限管理員'}｜有效時間：${updated.webAccessTtlMin} 分鐘`;
+      await this.actionLogs.log({
+        guildId,
+        actorId: interaction.user.id,
+        actorName,
+        source: 'discord',
+        action: '更新限時網頁存取設定',
+        details: summary,
+      });
+      await this.actionLogs.replyNotice(interaction, `✅ 已更新限時網頁存取設定！\n${summary}`, 'success');
     }
   }
 }

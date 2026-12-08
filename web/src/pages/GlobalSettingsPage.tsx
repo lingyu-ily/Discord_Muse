@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { HardDrive, Radio, RefreshCw, Save, Shield, Trash2 } from 'lucide-react';
+import { Globe, HardDrive, Radio, RefreshCw, Save, Shield, Trash2 } from 'lucide-react';
 import { apiRequest, formatBytes, formatDuration } from '../api';
 import type { CacheStats, GlobalSettings, RpcActivityType } from '../types';
 
@@ -101,6 +101,26 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
           {saving ? '儲存中...' : '儲存全域設定'}
         </button>
       </div>
+
+      {/* Web Public URL */}
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+        <div className="flex items-center gap-2 text-sky-400 font-semibold">
+          <Globe className="h-5 w-5" />
+          網頁控制台對外公開網址 (Public URL)
+        </div>
+        <div>
+          <label className="block text-xs text-slate-400 mb-1.5">
+            供 Discord「⚙️ 設定」面板產生限時網頁登入連結使用（例如 `https://muse.example.com` 或 `http://your-ip:3000`，留空則回退使用環境變數 `WEB_PUBLIC_URL`）
+          </label>
+          <input
+            type="url"
+            value={settings.webPublicUrl}
+            onChange={(e) => update('webPublicUrl', e.target.value)}
+            placeholder="https://muse.example.com"
+            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+          />
+        </div>
+      </section>
 
       {/* Bot Presence RPC */}
       <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">

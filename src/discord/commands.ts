@@ -325,6 +325,28 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
           .addBooleanOption((opt) =>
             opt.setName('bot_presence_enabled').setDescription('（全域）是否於 Bot 活動狀態顯示播放中曲目'),
           ),
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('web')
+          .setDescription('設定可從設定面板取得限時網頁控制台連結的身分組與有效時間')
+          .addRoleOption((opt) =>
+            opt
+              .setName('web_access_role')
+              .setDescription('指定可取得限時網頁控制台連結的身分組'),
+          )
+          .addBooleanOption((opt) =>
+            opt
+              .setName('clear_web_access_role')
+              .setDescription('清除限時網頁存取身分組（恢復僅限管理員）'),
+          )
+          .addIntegerOption((opt) =>
+            opt
+              .setName('ttl_minutes')
+              .setDescription('限時網頁連結與登入有效分鐘數（5 - 1440 分鐘，預設 30）')
+              .setMinValue(5)
+              .setMaxValue(1440),
+          ),
       ),
   ];
 

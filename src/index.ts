@@ -22,6 +22,7 @@ async function main(): Promise<void> {
     precacheConcurrency: config.defaultPrecacheConcurrency,
     emptyChannelTimeoutSec: config.defaultEmptyTimeoutSec,
     ytdlpCookiesPath: config.ytdlpCookiesPath,
+    webPublicUrl: config.webPublicUrl,
   });
 
   const binaries = new BinaryManager(config.binDir, config.ytdlpPath, config.ffmpegPath);

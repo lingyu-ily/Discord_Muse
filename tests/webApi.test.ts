@@ -12,6 +12,7 @@ import { AppDatabase } from '../src/db/repositories.js';
 import { ControlPanelManager } from '../src/discord/panelManager.js';
 import { PresenceManager } from '../src/discord/presenceManager.js';
 import { ActionLogService } from '../src/services/actionLogService.js';
+import { signGuildSessionToken, signMagicAccessToken } from '../src/web/auth.js';
 import { createWebServer } from '../src/web/server.js';
 
 test('Web API enforces auth and supports settings, normalization, RPC, and logs', async () => {
@@ -43,7 +44,36 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
     presenceManager,
     bot: {
       isReady: () => true,
-      listGuildSummaries: () => [],
+      listGuildSummaries: () => [
+        {
+          id: 'guild-1',
+          name: 'Guild One',
+          iconUrl: null,
+          memberCount: 10,
+          status: 'idle',
+          voiceChannelId: null,
+          voiceChannelName: null,
+          currentTrackTitle: null,
+          queueLength: 0,
+          textChannels: [],
+          voiceChannels: [],
+          roles: [],
+        },
+        {
+          id: 'guild-2',
+          name: 'Guild Two',
+          iconUrl: null,
+          memberCount: 20,
+          status: 'idle',
+          voiceChannelId: null,
+          voiceChannelName: null,
+          currentTrackTitle: null,
+          queueLength: 0,
+          textChannels: [],
+          voiceChannels: [],
+          roles: [],
+        },
+      ],
       joinVoiceChannelById: async () => ({ channelName: 'Music' }),
     },
   });
@@ -254,6 +284,145 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
     const logsBody = (await logsRes.json()) as { logs: Array<{ action: string }> };
     assert.ok(logsBody.logs.some((l) => l.action === '更新伺服器設定'));
     assert.ok(logsBody.logs.some((l) => l.action === '新增預設播放清單曲目'));
+
+    // 9. Guild & Global web access settings validation and persistence
+    const putWebSettings = await fetch(`${baseUrl}/api/guilds/guild-1/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        webAccessRoleId: 'role-web-1',
+        webAccessTtlMin: 45,
+      }),
+    });
+    assert.equal(putWebSettings.status, 200);
+    const webGuildData = (await putWebSettings.json()) as Record<string, unknown>;
+    assert.equal(webGuildData.webAccessRoleId, 'role-web-1');
+    assert.equal(webGuildData.webAccessTtlMin, 45);
+
+    const badPublicUrl = await fetch(`${baseUrl}/api/global/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer test-bearer-token-123456',
+      },
+      body: JSON.stringify({ webPublicUrl: 'not-a-valid-url' }),
+    });
+    assert.equal(badPublicUrl.status, 400);
+
+    const okPublicUrl = await fetch(`${baseUrl}/api/global/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer test-bearer-token-123456',
+      },
+      body: JSON.stringify({ webPublicUrl: 'https://muse.example.com/' }),
+    });
+    assert.equal(okPublicUrl.status, 200);
+    assert.equal(((await okPublicUrl.json()) as Record<string, unknown>).webPublicUrl, 'https://muse.example.com');
+
+    // 10. Magic link redemption sets guild-scoped temporary cookie and enforces strict guild isolation
+    const expiredMagic = signMagicAccessToken(config.webSessionSecret, {
+      guildId: 'guild-1',
+      userId: 'discord-u1',
+      username: 'Alice',
+      expiresAt: Date.now() - 1000,
+    });
+    const expiredRes = await fetch(`${baseUrl}/api/auth/magic?token=${encodeURIComponent(expiredMagic)}`, {
+      redirect: 'manual',
+    });
+    assert.equal(expiredRes.status, 302);
+    assert.equal(expiredRes.headers.get('location'), '/?authError=expired');
+    assert.equal(expiredRes.headers.get('set-cookie'), null);
+
+    const validMagic = signMagicAccessToken(config.webSessionSecret, {
+      guildId: 'guild-1',
+      userId: 'discord-u1',
+      username: 'Alice',
+      expiresAt: Date.now() + 30 * 60_000,
+    });
+    const magicRes = await fetch(`${baseUrl}/api/auth/magic?token=${encodeURIComponent(validMagic)}`, {
+      redirect: 'manual',
+    });
+    assert.equal(magicRes.status, 302);
+    assert.equal(magicRes.headers.get('location'), '/');
+    assert.equal(magicRes.headers.get('cache-control'), 'no-store');
+    const tempSetCookie = magicRes.headers.get('set-cookie');
+    assert.ok(tempSetCookie && tempSetCookie.includes('muse_session='));
+    const tempCookieHeader = tempSetCookie.split(';')[0];
+
+    // /api/auth/me exposes guild-scoped session info
+    const meRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: tempCookieHeader },
+    });
+    assert.equal(meRes.status, 200);
+    const meBody = (await meRes.json()) as Record<string, unknown>;
+    assert.equal(meBody.authenticated, true);
+    assert.equal(meBody.scope, 'guild');
+    assert.equal(meBody.guildId, 'guild-1');
+    assert.equal(meBody.actorId, 'discord-u1');
+    assert.equal(meBody.actorName, 'Alice');
+    assert.equal(typeof meBody.expiresAt, 'number');
+
+    // /api/guilds returns ONLY guild-1; /api/bot hides apiTokenHint
+    const scopedGuildsRes = await fetch(`${baseUrl}/api/guilds`, {
+      headers: { Cookie: tempCookieHeader },
+    });
+    assert.equal(scopedGuildsRes.status, 200);
+    const scopedGuilds = ((await scopedGuildsRes.json()) as { guilds: Array<{ id: string }> }).guilds;
+    assert.deepEqual(scopedGuilds.map((g) => g.id), ['guild-1']);
+
+    const scopedBotRes = await fetch(`${baseUrl}/api/bot`, {
+      headers: { Cookie: tempCookieHeader },
+    });
+    assert.equal(scopedBotRes.status, 200);
+    assert.equal(((await scopedBotRes.json()) as Record<string, unknown>).apiTokenHint, null);
+
+    // Scoped session CAN update own guild settings & attributes action log to Discord user
+    const scopedOwnPut = await fetch(`${baseUrl}/api/guilds/guild-1/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: tempCookieHeader },
+      body: JSON.stringify({ autoResumeOnRejoin: false }),
+    });
+    assert.equal(scopedOwnPut.status, 200);
+    const scopedLogs = db.listActionLogs('guild-1', { limit: 10 });
+    assert.ok(
+      scopedLogs.some(
+        (l) => l.action === '更新伺服器設定' && l.actorId === 'discord-u1' && l.actorName === 'Alice',
+      ),
+    );
+    assert.ok(
+      scopedLogs.some(
+        (l) => l.action === '限時連結登入網頁後台' && l.actorId === 'discord-u1' && l.actorName === 'Alice',
+      ),
+    );
+
+    // Scoped session CANNOT access another guild, global settings, or cache
+    const otherGuildRes = await fetch(`${baseUrl}/api/guilds/guild-2/settings`, {
+      headers: { Cookie: tempCookieHeader },
+    });
+    assert.equal(otherGuildRes.status, 403);
+
+    const globalForbidden = await fetch(`${baseUrl}/api/global/settings`, {
+      headers: { Cookie: tempCookieHeader },
+    });
+    assert.equal(globalForbidden.status, 403);
+
+    const cacheForbidden = await fetch(`${baseUrl}/api/cache`, {
+      headers: { Cookie: tempCookieHeader },
+    });
+    assert.equal(cacheForbidden.status, 403);
+
+    // Expired guild session cookie is rejected with 401
+    const expiredSessionCookie = signGuildSessionToken(config.webSessionSecret, {
+      guildId: 'guild-1',
+      userId: 'discord-u1',
+      username: 'Alice',
+      expiresAt: Date.now() - 1000,
+    });
+    const expiredSessionRes = await fetch(`${baseUrl}/api/guilds/guild-1/settings`, {
+      headers: { Cookie: `muse_session=${expiredSessionCookie}` },
+    });
+    assert.equal(expiredSessionRes.status, 401);
   } finally {
     players.shutdownAll();
     await web.stop();

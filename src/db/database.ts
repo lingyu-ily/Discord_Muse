@@ -17,7 +17,8 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       cache_enabled INTEGER NOT NULL DEFAULT 1,
       cache_max_size_mb INTEGER NOT NULL DEFAULT 2048,
       precache_concurrency INTEGER NOT NULL DEFAULT 2,
-      ytdlp_cookies_path TEXT NOT NULL DEFAULT ''
+      ytdlp_cookies_path TEXT NOT NULL DEFAULT '',
+      web_public_url TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS guild_settings (
@@ -42,6 +43,8 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       normalize_target_lufs REAL NOT NULL DEFAULT -14,
       max_queue_size INTEGER NOT NULL DEFAULT 500,
       dj_role_id TEXT,
+      web_access_role_id TEXT,
+      web_access_ttl_min INTEGER NOT NULL DEFAULT 30,
       require_same_voice_channel INTEGER NOT NULL DEFAULT 0,
       default_playlist_enabled INTEGER NOT NULL DEFAULT 1,
       default_playlist_mode TEXT NOT NULL DEFAULT 'shuffle',
@@ -111,9 +114,22 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
     );
   `);
 
+  const globalCols = db
+    .prepare('PRAGMA table_info(global_settings)')
+    .all() as Array<{ name: string }>;
+  if (!globalCols.some((c) => c.name === 'web_public_url')) {
+    db.exec("ALTER TABLE global_settings ADD COLUMN web_public_url TEXT NOT NULL DEFAULT ''");
+  }
+
   const guildCols = db
     .prepare('PRAGMA table_info(guild_settings)')
     .all() as Array<{ name: string }>;
+  if (!guildCols.some((c) => c.name === 'web_access_role_id')) {
+    db.exec('ALTER TABLE guild_settings ADD COLUMN web_access_role_id TEXT');
+  }
+  if (!guildCols.some((c) => c.name === 'web_access_ttl_min')) {
+    db.exec('ALTER TABLE guild_settings ADD COLUMN web_access_ttl_min INTEGER NOT NULL DEFAULT 30');
+  }
   if (!guildCols.some((c) => c.name === 'control_panel_remove_reactions')) {
     db.exec(
       'ALTER TABLE guild_settings ADD COLUMN control_panel_remove_reactions INTEGER NOT NULL DEFAULT 1',

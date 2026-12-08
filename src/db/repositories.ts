@@ -35,6 +35,7 @@ export interface DatabaseDefaults {
   precacheConcurrency?: number;
   emptyChannelTimeoutSec?: number;
   ytdlpCookiesPath?: string;
+  webPublicUrl?: string;
 }
 
 export class AppDatabase {
@@ -48,18 +49,20 @@ export class AppDatabase {
       precacheConcurrency: defaults.precacheConcurrency ?? 2,
       emptyChannelTimeoutSec: defaults.emptyChannelTimeoutSec ?? 180,
       ytdlpCookiesPath: defaults.ytdlpCookiesPath ?? '',
+      webPublicUrl: (defaults.webPublicUrl ?? '').trim().replace(/\/+$/, ''),
     };
 
     // Seed global_settings row once using env/egg defaults on fresh database
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO global_settings (id, cache_max_size_mb, precache_concurrency, ytdlp_cookies_path)
-         VALUES (1, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO global_settings (id, cache_max_size_mb, precache_concurrency, ytdlp_cookies_path, web_public_url)
+         VALUES (1, ?, ?, ?, ?)`,
       )
       .run(
         this.defaults.cacheMaxSizeMb,
         this.defaults.precacheConcurrency,
         this.defaults.ytdlpCookiesPath,
+        this.defaults.webPublicUrl,
       );
   }
 
@@ -83,12 +86,14 @@ export class AppDatabase {
       cacheMaxSizeMb: Number(row.cache_max_size_mb ?? this.defaults.cacheMaxSizeMb),
       precacheConcurrency: Number(row.precache_concurrency ?? this.defaults.precacheConcurrency),
       ytdlpCookiesPath: String(row.ytdlp_cookies_path ?? ''),
+      webPublicUrl: String(row.web_public_url ?? ''),
     };
   }
 
   updateGlobalSettings(patch: Partial<GlobalSettings>): GlobalSettings {
     const cur = this.getGlobalSettings();
     const next: GlobalSettings = { ...cur, ...patch };
+    const normalizedPublicUrl = next.webPublicUrl.trim().replace(/\/+$/, '');
     this.db
       .prepare(
         `UPDATE global_settings SET
@@ -99,7 +104,8 @@ export class AppDatabase {
           cache_enabled = ?,
           cache_max_size_mb = ?,
           precache_concurrency = ?,
-          ytdlp_cookies_path = ?
+          ytdlp_cookies_path = ?,
+          web_public_url = ?
         WHERE id = 1`,
       )
       .run(
@@ -111,6 +117,7 @@ export class AppDatabase {
         Math.max(64, Math.min(102400, Math.round(next.cacheMaxSizeMb))),
         Math.max(1, Math.min(8, Math.round(next.precacheConcurrency))),
         next.ytdlpCookiesPath,
+        normalizedPublicUrl,
       );
     return this.getGlobalSettings();
   }
@@ -170,6 +177,8 @@ export class AppDatabase {
       normalizeTargetLufs: Number(row.normalize_target_lufs ?? -14),
       maxQueueSize: Number(row.max_queue_size ?? 500),
       djRoleId: row.dj_role_id ? String(row.dj_role_id) : null,
+      webAccessRoleId: row.web_access_role_id ? String(row.web_access_role_id) : null,
+      webAccessTtlMin: Number(row.web_access_ttl_min ?? 30),
       requireSameVoiceChannel:
         row.require_same_voice_channel === undefined
           ? false
@@ -229,6 +238,8 @@ export class AppDatabase {
           normalize_target_lufs = ?,
           max_queue_size = ?,
           dj_role_id = ?,
+          web_access_role_id = ?,
+          web_access_ttl_min = ?,
           require_same_voice_channel = ?,
           default_playlist_enabled = ?,
           default_playlist_mode = ?,
@@ -261,6 +272,8 @@ export class AppDatabase {
         Math.max(-24, Math.min(-5, Number(next.normalizeTargetLufs))),
         Math.max(10, Math.min(2000, Math.round(next.maxQueueSize))),
         next.djRoleId,
+        next.webAccessRoleId,
+        Math.max(5, Math.min(1440, Math.round(Number(next.webAccessTtlMin) || 30))),
         next.requireSameVoiceChannel ? 1 : 0,
         next.defaultPlaylistEnabled ? 1 : 0,
         safeDefaultMode,

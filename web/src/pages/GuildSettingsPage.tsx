@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AudioLines, ListMusic, Save, Send, SlidersHorizontal, Tv, Volume2, Clock, Radio } from 'lucide-react';
+import { AudioLines, KeyRound, ListMusic, Save, Send, SlidersHorizontal, Tv, Volume2, Clock, Radio } from 'lucide-react';
 import { apiRequest } from '../api';
 import type {
   ActionReplyMode,
@@ -66,6 +66,8 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           normalizeTargetLufs: settings.normalizeTargetLufs,
           maxQueueSize: settings.maxQueueSize,
           djRoleId: settings.djRoleId,
+          webAccessRoleId: settings.webAccessRoleId,
+          webAccessTtlMin: settings.webAccessTtlMin,
           requireSameVoiceChannel: settings.requireSameVoiceChannel,
           defaultPlaylistEnabled: settings.defaultPlaylistEnabled,
           defaultPlaylistMode: settings.defaultPlaylistMode,
@@ -616,6 +618,71 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           </div>
         </section>
       </div>
+
+      {/* Web Access Temporary Link Settings */}
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex items-center gap-2 text-indigo-400 font-semibold">
+          <KeyRound className="h-5 w-5" />
+          Discord 限時網頁存取設定
+        </div>
+        <p className="text-xs text-slate-400">
+          擁有指定身分組（或管理伺服器權限）的成員，可在 Discord 播放控制面板點擊「⚙️ 設定」產生僅限本伺服器的免密限時登入連結。請同時確認已於「全域 / RPC / 緩存」或環境變數設定 `WEB_PUBLIC_URL`。
+        </p>
+
+        <div className="grid md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">允許產生限時網頁連結的身分組</label>
+            <select
+              value={settings.webAccessRoleId ?? ''}
+              onChange={(e) => update('webAccessRoleId', e.target.value || null)}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            >
+              <option value="">（僅限伺服器管理員）</option>
+              {guild.roles.map((r) => (
+                <option key={r.id} value={r.id}>
+                  @{r.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">限時連結與登入有效分鐘數（5～1440）</label>
+            <div className="flex gap-2">
+              <input
+                type="number"
+                min={5}
+                max={1440}
+                value={settings.webAccessTtlMin || ''}
+                onChange={(e) => update('webAccessTtlMin', Number(e.target.value))}
+                onBlur={() =>
+                  update(
+                    'webAccessTtlMin',
+                    Math.max(5, Math.min(1440, Math.round(settings.webAccessTtlMin || 30))),
+                  )
+                }
+                className="w-28 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <div className="flex flex-1 gap-1.5">
+                {[15, 30, 60, 180].map((min) => (
+                  <button
+                    key={min}
+                    type="button"
+                    onClick={() => update('webAccessTtlMin', min)}
+                    className={`flex-1 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                      settings.webAccessTtlMin === min
+                        ? 'bg-indigo-500/20 border-indigo-500/40 text-indigo-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {min >= 60 ? `${min / 60}小時` : `${min}分`}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Default Playlist Settings */}
       <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">

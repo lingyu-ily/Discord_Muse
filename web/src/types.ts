@@ -129,6 +129,8 @@ export interface GuildSettings {
   normalizeTargetLufs: number;
   maxQueueSize: number;
   djRoleId: string | null;
+  webAccessRoleId: string | null;
+  webAccessTtlMin: number;
   requireSameVoiceChannel: boolean;
   defaultPlaylistEnabled: boolean;
   defaultPlaylistMode: DefaultPlaylistMode;
@@ -149,6 +151,16 @@ export interface GlobalSettings {
   cacheMaxSizeMb: number;
   precacheConcurrency: number;
   ytdlpCookiesPath: string;
+  webPublicUrl: string;
+}
+
+export interface AuthSessionInfo {
+  authenticated: boolean;
+  scope: 'admin' | 'guild' | null;
+  guildId: string | null;
+  actorId: string | null;
+  actorName: string | null;
+  expiresAt: number | null;
 }
 
 export interface CacheStats {

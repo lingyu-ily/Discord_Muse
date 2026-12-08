@@ -1,3 +1,22 @@
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+const unauthorizedListeners = new Set<() => void>();
+
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
@@ -22,11 +41,16 @@ export async function apiRequest<T>(
   }
 
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      for (const listener of unauthorizedListeners) {
+        listener();
+      }
+    }
     const errMsg =
       typeof data === 'object' && data && 'error' in data
         ? String((data as { error: unknown }).error)
         : `HTTP ${res.status}`;
-    throw new Error(errMsg);
+    throw new ApiError(errMsg, res.status);
   }
 
   return data as T;

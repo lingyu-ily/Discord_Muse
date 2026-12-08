@@ -177,6 +177,7 @@ export function buildSettingsViewPayload(
           `無人自動退出時間：**${s.emptyChannelTimeoutSec === 0 ? '永不退出' : `${s.emptyChannelTimeoutSec} 秒`}**`,
           `有人回房自動續播：**${s.autoResumeOnRejoin ? '開啟' : '關閉'}**`,
           `DJ 身分組：${s.djRoleId ? `<@&${s.djRoleId}>` : '無限制'}`,
+          `限時網頁存取身分組：${s.webAccessRoleId ? `<@&${s.webAccessRoleId}>` : '僅限管理員'}（有效時間：**${s.webAccessTtlMin} 分鐘**）`,
           `限制同語音頻道操作：**${s.requireSameVoiceChannel ? '開啟' : '關閉'}**`,
         ].join('\n'),
       ),

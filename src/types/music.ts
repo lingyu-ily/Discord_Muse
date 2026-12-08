@@ -87,6 +87,7 @@ export interface GlobalSettings {
   cacheMaxSizeMb: number;
   precacheConcurrency: number;
   ytdlpCookiesPath: string;
+  webPublicUrl: string;
 }
 
 export interface GuildSettings {
@@ -111,6 +112,8 @@ export interface GuildSettings {
   normalizeTargetLufs: number;
   maxQueueSize: number;
   djRoleId: string | null;
+  webAccessRoleId: string | null;
+  webAccessTtlMin: number;
   requireSameVoiceChannel: boolean;
   defaultPlaylistEnabled: boolean;
   defaultPlaylistMode: DefaultPlaylistMode;

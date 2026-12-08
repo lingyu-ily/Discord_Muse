@@ -14,6 +14,7 @@ import {
   buildPlaylistPickerPayload,
 } from '../src/discord/interactions/playlistPicker.js';
 import { buildEphemeralQueueManagerPayload } from '../src/discord/interactions/queueManager.js';
+import { buildEphemeralSettingsPayload } from '../src/discord/interactions/settingsPanel.js';
 import { renderPlayerPanel } from '../src/discord/panelRenderer.js';
 import {
   V2_COLORS,
@@ -184,6 +185,8 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     assert.ok(idleCheck.allText.includes('未連線語音頻道'), 'Disconnected idle panel should display voice status');
     assert.equal(idleCheck.customIds.size, 11, 'Disconnected control panel should expose join button plus 10 player buttons');
     assert.equal(idleCheck.customIds.has('player:join'), true, 'Disconnected control panel should include player:join button');
+    assert.equal(idleCheck.customIds.has('player:settings'), true, 'Control panel should include player:settings button');
+    assert.equal(idleCheck.customIds.has('player:shuffle'), false, 'Control panel should replace player:shuffle with player:settings');
 
     // 1b. Connected idle panel exposes join only while there are no listeners.
     const emptyConnected = {
@@ -356,6 +359,58 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
       settingsCheck.allText.includes('預設播放清單設定'),
       'Settings view should include default playlist settings section',
     );
+    assert.ok(
+      settingsCheck.allText.includes('限時網頁存取身分組：僅限管理員（有效時間：**30 分鐘**）'),
+      'Settings view should include web access role and TTL',
+    );
+
+    // 6b. Ephemeral quick settings panel (normal member, eligible web member, and active Link button)
+    const quickSettingsNormal = assertValidV2Payload(
+      toEphemeralV2(
+        buildEphemeralSettingsPayload({
+          settings,
+          defaultPlaylistCount: 2,
+          canAccessWeb: false,
+        }),
+      ),
+      { expectEphemeral: true },
+    );
+    assert.equal(quickSettingsNormal.customIds.has('cfg:toggle:normalizeVolume'), true);
+    assert.equal(quickSettingsNormal.customIds.has('cfg:toggle:pauseFadeEnabled'), true);
+    assert.equal(quickSettingsNormal.customIds.has('cfg:toggle:trackFadeEnabled'), true);
+    assert.equal(quickSettingsNormal.customIds.has('cfg:toggle:autoResumeOnRejoin'), true);
+    assert.equal(quickSettingsNormal.customIds.has('cfg:toggle:defaultPlaylistEnabled'), true);
+    assert.equal(quickSettingsNormal.customIds.has('cfg:toggle:defaultPlaylistInterruptOnRequest'), true);
+    assert.equal(quickSettingsNormal.customIds.has('cfg:web_link'), false);
+
+    const quickSettingsWeb = assertValidV2Payload(
+      toEphemeralV2(
+        buildEphemeralSettingsPayload({
+          settings,
+          defaultPlaylistCount: 2,
+          canAccessWeb: true,
+        }),
+      ),
+      { expectEphemeral: true },
+    );
+    assert.equal(quickSettingsWeb.customIds.has('cfg:web_link'), true);
+
+    const quickSettingsWithLink = assertValidV2Payload(
+      toEphemeralV2(
+        buildEphemeralSettingsPayload({
+          settings,
+          defaultPlaylistCount: 2,
+          canAccessWeb: true,
+          notice: '✅ 已產生限時網頁連結',
+          webLink: {
+            url: 'https://muse.example.com/api/auth/magic?token=abc.def',
+            expiresAt: Date.now() + 30 * 60_000,
+          },
+        }),
+      ),
+      { expectEphemeral: true },
+    );
+    assert.ok(quickSettingsWithLink.allText.includes('限時網頁控制台'));
 
     const defaultViewCheck = assertValidV2Payload(
       toEphemeralV2(

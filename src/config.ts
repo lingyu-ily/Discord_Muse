@@ -16,6 +16,7 @@ const envSchema = z.object({
   WEB_ADMIN_PASSWORD: z.string().default('changeme123'),
   WEB_API_TOKEN: z.string().default(''),
   WEB_SESSION_SECRET: z.string().default(''),
+  WEB_PUBLIC_URL: z.string().default(''),
   DATA_DIR: z.string().default('./data'),
   CACHE_MAX_SIZE_MB: z.coerce.number().int().min(64).max(102400).default(2048),
   PRECACHE_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(2),
@@ -34,6 +35,7 @@ export interface AppConfig {
   webAdminPassword: string;
   webApiToken: string;
   webSessionSecret: string;
+  webPublicUrl: string;
   dataDir: string;
   cacheDir: string;
   binDir: string;
@@ -89,6 +91,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     webAdminPassword: parsed.WEB_ADMIN_PASSWORD,
     webApiToken,
     webSessionSecret,
+    webPublicUrl: parsed.WEB_PUBLIC_URL.trim().replace(/\/+$/, ''),
     dataDir,
     cacheDir,
     binDir,

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
-import express, { type Express } from 'express';
+import express, { type Express, type Request, type Response } from 'express';
 import { Server as SocketIOServer } from 'socket.io';
 import { z } from 'zod';
 import type { CacheManager } from '../audio/cacheManager.js';
@@ -21,10 +21,17 @@ import { formatBytes, formatDuration, truncate } from '../utils/format.js';
 import {
   SESSION_COOKIE_NAME,
   createRequireAuthMiddleware,
-  isRequestAuthorized,
+  getWebSession,
+  normalizePublicUrl,
+  requireAdminMiddleware,
+  requireGuildAccessMiddleware,
+  resolveRequestSession,
   safeEqual,
+  signGuildSessionToken,
   signSessionToken,
+  verifyMagicAccessToken,
   type AuthConfig,
+  type WebSession,
 } from './auth.js';
 
 export interface WebServerDeps {
@@ -62,6 +69,8 @@ const guildSettingsPatchSchema = z.object({
   normalizeTargetLufs: z.number().min(-24).max(-5).optional(),
   maxQueueSize: z.number().int().min(10).max(2000).optional(),
   djRoleId: z.string().nullable().optional(),
+  webAccessRoleId: z.string().nullable().optional(),
+  webAccessTtlMin: z.number().int().min(5).max(1440).optional(),
   requireSameVoiceChannel: z.boolean().optional(),
   defaultPlaylistEnabled: z.boolean().optional(),
   defaultPlaylistMode: z.enum(['shuffle', 'sequential']).optional(),
@@ -82,6 +91,13 @@ const globalSettingsPatchSchema = z.object({
   cacheMaxSizeMb: z.number().int().min(64).max(102400).optional(),
   precacheConcurrency: z.number().int().min(1).max(8).optional(),
   ytdlpCookiesPath: z.string().max(500).optional(),
+  webPublicUrl: z
+    .string()
+    .max(300)
+    .refine((val) => val.trim() === '' || normalizePublicUrl(val) !== null, {
+      message: '公開網址必須為有效的 http:// 或 https:// 網址。',
+    })
+    .optional(),
 });
 
 const enqueueItemSchema = z.object({
@@ -112,6 +128,19 @@ export function createWebServer(deps: WebServerDeps) {
     cors: { origin: true, credentials: true },
   });
 
+  const isHttpsRequest = (req: Request): boolean => {
+    const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+    return req.secure || forwardedProto === 'https';
+  };
+
+  const getWebActor = (res: Response): { id: string; name: string } => {
+    const session = getWebSession(res);
+    return {
+      id: session?.actorId ?? 'web-admin',
+      name: session?.actorName ?? 'Web Admin',
+    };
+  };
+
   // Socket.IO authentication middleware
   io.use((socket, next) => {
     const authToken = typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : '';
@@ -119,7 +148,9 @@ export function createWebServer(deps: WebServerDeps) {
     if (authToken && !headers.authorization) {
       headers.authorization = `Bearer ${authToken}`;
     }
-    if (isRequestAuthorized({ headers }, authConfig)) {
+    const session = resolveRequestSession({ headers }, authConfig);
+    if (session) {
+      socket.data.session = session;
       next();
     } else {
       next(new Error('UNAUTHORIZED'));
@@ -127,8 +158,33 @@ export function createWebServer(deps: WebServerDeps) {
   });
 
   io.on('connection', (socket) => {
+    const session = socket.data.session as WebSession | undefined;
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    if (session && session.scope === 'guild') {
+      const remainingMs = Math.max(0, session.exp - Date.now());
+      if (remainingMs <= 0) {
+        socket.disconnect(true);
+        return;
+      }
+      expiryTimer = setTimeout(() => {
+        socket.disconnect(true);
+      }, Math.min(remainingMs, 2_147_483_647));
+      expiryTimer.unref?.();
+      socket.on('disconnect', () => {
+        if (expiryTimer) clearTimeout(expiryTimer);
+      });
+    }
+
     socket.on('guild:subscribe', (guildId: string) => {
       if (typeof guildId !== 'string' || !guildId) return;
+      if (!session || session.exp <= Date.now()) {
+        socket.disconnect(true);
+        return;
+      }
+      if (session.scope === 'guild' && session.guildId !== guildId) {
+        return;
+      }
       for (const room of socket.rooms) {
         if (room.startsWith('guild:')) socket.leave(room);
       }
@@ -176,11 +232,52 @@ export function createWebServer(deps: WebServerDeps) {
     res.cookie(SESSION_COOKIE_NAME, token, {
       httpOnly: true,
       sameSite: 'lax',
-      secure: req.secure,
+      secure: isHttpsRequest(req),
       maxAge: 7 * 24 * 60 * 60 * 1000,
       path: '/',
     });
     res.json({ ok: true });
+  });
+
+  app.get('/api/auth/magic', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+
+    const token = typeof req.query.token === 'string' ? req.query.token : '';
+    const verified = verifyMagicAccessToken(token, authConfig.sessionSecret);
+    if (!verified) {
+      res.redirect(302, '/?authError=expired');
+      return;
+    }
+
+    const remainingMs = Math.max(0, verified.exp - Date.now());
+    const sessionToken = signGuildSessionToken(authConfig.sessionSecret, {
+      guildId: verified.guildId,
+      userId: verified.userId,
+      username: verified.username,
+      expiresAt: verified.exp,
+    });
+
+    res.cookie(SESSION_COOKIE_NAME, sessionToken, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req),
+      maxAge: remainingMs,
+      path: '/',
+    });
+
+    await actionLogs
+      .log({
+        guildId: verified.guildId,
+        actorId: verified.userId,
+        actorName: verified.username,
+        source: 'web',
+        action: '限時連結登入網頁後台',
+        details: `透過 Discord 限時連結登入（剩餘約 ${Math.max(1, Math.ceil(remainingMs / 60_000))} 分鐘）`,
+      })
+      .catch(() => undefined);
+
+    res.redirect(302, '/');
   });
 
   app.post('/api/auth/logout', (_req, res) => {
@@ -189,8 +286,25 @@ export function createWebServer(deps: WebServerDeps) {
   });
 
   app.get('/api/auth/me', (req, res) => {
+    const session = resolveRequestSession(req, authConfig);
+    if (!session) {
+      res.json({
+        authenticated: false,
+        scope: null,
+        guildId: null,
+        actorId: null,
+        actorName: null,
+        expiresAt: null,
+      });
+      return;
+    }
     res.json({
-      authenticated: isRequestAuthorized(req, authConfig),
+      authenticated: true,
+      scope: session.scope,
+      guildId: session.scope === 'guild' ? session.guildId : null,
+      actorId: session.actorId,
+      actorName: session.actorName,
+      expiresAt: session.exp === Number.MAX_SAFE_INTEGER ? null : session.exp,
     });
   });
 
@@ -198,19 +312,32 @@ export function createWebServer(deps: WebServerDeps) {
 
   const api = express.Router();
   api.use(createRequireAuthMiddleware(authConfig));
+  api.use('/guilds/:guildId', requireGuildAccessMiddleware);
+  api.use('/global', requireAdminMiddleware);
+  api.use('/cache', requireAdminMiddleware);
 
   api.get('/bot', (_req, res) => {
     const user = bot.client?.user;
+    const session = getWebSession(res);
     res.json({
       ready: bot.isReady(),
       tag: user?.tag ?? null,
       avatarUrl: user?.displayAvatarURL?.() ?? null,
-      apiTokenHint: authConfig.apiToken ? `${authConfig.apiToken.slice(0, 6)}••••` : null,
+      apiTokenHint:
+        session?.scope === 'admin' && authConfig.apiToken
+          ? `${authConfig.apiToken.slice(0, 6)}••••`
+          : null,
     });
   });
 
   api.get('/guilds', (_req, res) => {
-    res.json({ guilds: bot.listGuildSummaries() });
+    const session = getWebSession(res);
+    const allGuilds = bot.listGuildSummaries();
+    const guilds =
+      session?.scope === 'guild'
+        ? allGuilds.filter((g) => g.id === session.guildId)
+        : allGuilds;
+    res.json({ guilds });
   });
 
   api.get('/guilds/:guildId/state', (req, res) => {
@@ -225,11 +352,12 @@ export function createWebServer(deps: WebServerDeps) {
       return;
     }
     try {
+      const actor = getWebActor(res);
       const { channelName } = await bot.joinVoiceChannelById(req.params.guildId, channelId);
       await actionLogs.log({
         guildId: req.params.guildId,
-        actorId: 'web-admin',
-        actorName: 'Web Admin',
+        actorId: actor.id,
+        actorName: actor.name,
         source: 'web',
         action: '加入語音頻道',
         details: `從網頁後台加入語音頻道「${channelName}」`,
@@ -241,12 +369,13 @@ export function createWebServer(deps: WebServerDeps) {
   });
 
   api.post('/guilds/:guildId/voice/leave', async (req, res) => {
+    const actor = getWebActor(res);
     const player = players.getOrCreate(req.params.guildId);
     player.disconnect(false);
     await actionLogs.log({
       guildId: req.params.guildId,
-      actorId: 'web-admin',
-      actorName: 'Web Admin',
+      actorId: actor.id,
+      actorName: actor.name,
       source: 'web',
       action: '離開語音頻道',
       details: '從網頁後台離開語音頻道（保留佇列）',
@@ -261,6 +390,7 @@ export function createWebServer(deps: WebServerDeps) {
       return;
     }
     try {
+      const actor = getWebActor(res);
       const analysis = analyzeInputUrl(query);
       if (analysis.isPlaylist) {
         const playlist = await ytdlp.inspectPlaylist(query);
@@ -272,7 +402,7 @@ export function createWebServer(deps: WebServerDeps) {
         res.json({ type: 'search', results });
         return;
       }
-      const track = await ytdlp.resolveSingleTrack(query, { id: 'web-admin', name: 'Web Admin' });
+      const track = await ytdlp.resolveSingleTrack(query, actor);
       res.json({ type: 'track', track });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -296,6 +426,7 @@ export function createWebServer(deps: WebServerDeps) {
     const player = players.getOrCreate(guildId);
 
     try {
+      const actor = getWebActor(res);
       if (!player.getVoiceChannelId() && parsed.data.voiceChannelId) {
         await bot.joinVoiceChannelById(guildId, parsed.data.voiceChannelId);
       }
@@ -310,8 +441,8 @@ export function createWebServer(deps: WebServerDeps) {
         durationSec: item.durationSec,
         thumbnail: item.thumbnail ?? null,
         source: item.source,
-        requesterId: 'web-admin',
-        requesterName: 'Web Admin',
+        requesterId: actor.id,
+        requesterName: actor.name,
         addedAt: now,
         cacheState: 'idle',
         cacheProgress: 0,
@@ -325,8 +456,8 @@ export function createWebServer(deps: WebServerDeps) {
 
       await actionLogs.log({
         guildId,
-        actorId: 'web-admin',
-        actorName: 'Web Admin',
+        actorId: actor.id,
+        actorName: actor.name,
         source: 'web',
         action: parsed.data.playNext ? '插播點歌' : '新增歌曲至佇列',
         details: summary,
@@ -411,10 +542,11 @@ export function createWebServer(deps: WebServerDeps) {
           return;
       }
 
+      const actor = getWebActor(res);
       await actionLogs.log({
         guildId,
-        actorId: 'web-admin',
-        actorName: 'Web Admin',
+        actorId: actor.id,
+        actorName: actor.name,
         source: 'web',
         action: `播放控制 (${action})`,
         details,
@@ -439,10 +571,11 @@ export function createWebServer(deps: WebServerDeps) {
         : [];
 
     if (removed.length > 0) {
+      const actor = getWebActor(res);
       await actionLogs.log({
         guildId,
-        actorId: 'web-admin',
-        actorName: 'Web Admin',
+        actorId: actor.id,
+        actorName: actor.name,
         source: 'web',
         action: '從佇列移除曲目',
         details: `移除 ${removed.length} 首：${removed.slice(0, 3).map((t) => truncate(t.title, 35)).join('、')}`,
@@ -461,10 +594,11 @@ export function createWebServer(deps: WebServerDeps) {
       res.status(400).json({ error: '無效的佇列索引。' });
       return;
     }
+    const actor = getWebActor(res);
     await actionLogs.log({
       guildId: req.params.guildId,
-      actorId: 'web-admin',
-      actorName: 'Web Admin',
+      actorId: actor.id,
+      actorName: actor.name,
       source: 'web',
       action: '調整佇列順序',
       details: `將第 ${from + 1} 首移動至第 ${to + 1} 首`,
@@ -506,6 +640,7 @@ export function createWebServer(deps: WebServerDeps) {
     }
 
     const guildId = req.params.guildId;
+    const actor = getWebActor(res);
     const now = Date.now();
     const { added, skippedDuplicates, rejectedLimit } = db.addDefaultPlaylistTracks(
       guildId,
@@ -517,8 +652,8 @@ export function createWebServer(deps: WebServerDeps) {
         durationSec: item.durationSec,
         thumbnail: item.thumbnail ?? null,
         source: item.source,
-        addedById: 'web-admin',
-        addedByName: 'Web Admin',
+        addedById: actor.id,
+        addedByName: actor.name,
         addedAt: now,
       })),
     );
@@ -534,8 +669,8 @@ export function createWebServer(deps: WebServerDeps) {
           : `新增 ${added.length} 首曲目至預設播放清單`;
       await actionLogs.log({
         guildId,
-        actorId: 'web-admin',
-        actorName: 'Web Admin',
+        actorId: actor.id,
+        actorName: actor.name,
         source: 'web',
         action: '新增預設播放清單曲目',
         details: summary,
@@ -572,10 +707,11 @@ export function createWebServer(deps: WebServerDeps) {
     panelManager.scheduleRefresh(guildId, 200);
 
     if (removed.length > 0) {
+      const actor = getWebActor(res);
       await actionLogs.log({
         guildId,
-        actorId: 'web-admin',
-        actorName: 'Web Admin',
+        actorId: actor.id,
+        actorName: actor.name,
         source: 'web',
         action: '移除預設播放清單曲目',
         details: `移除 ${removed.length} 首：${removed.slice(0, 3).map((t) => truncate(t.title, 35)).join('、')}`,
@@ -599,10 +735,11 @@ export function createWebServer(deps: WebServerDeps) {
       return;
     }
     players.getOrCreate(guildId).onDefaultPlaylistChanged();
+    const actor = getWebActor(res);
     await actionLogs.log({
       guildId,
-      actorId: 'web-admin',
-      actorName: 'Web Admin',
+      actorId: actor.id,
+      actorName: actor.name,
       source: 'web',
       action: '調整預設播放清單順序',
       details: `將第 ${from + 1} 首移動至第 ${to + 1} 首`,
@@ -615,10 +752,11 @@ export function createWebServer(deps: WebServerDeps) {
     const removedCount = db.clearDefaultPlaylist(guildId);
     players.getOrCreate(guildId).onDefaultPlaylistChanged();
     panelManager.scheduleRefresh(guildId, 200);
+    const actor = getWebActor(res);
     await actionLogs.log({
       guildId,
-      actorId: 'web-admin',
-      actorName: 'Web Admin',
+      actorId: actor.id,
+      actorName: actor.name,
       source: 'web',
       action: '清空預設播放清單',
       details: `已清空 ${removedCount} 首曲目`,
@@ -638,10 +776,11 @@ export function createWebServer(deps: WebServerDeps) {
       }
       const result = player.startDefaultPlaylist();
       if (result === 'started') {
+        const actor = getWebActor(res);
         await actionLogs.log({
           guildId,
-          actorId: 'web-admin',
-          actorName: 'Web Admin',
+          actorId: actor.id,
+          actorName: actor.name,
           source: 'web',
           action: '播放預設播放清單',
           details: '從網頁後台啟動預設播放清單播放',
@@ -675,10 +814,11 @@ export function createWebServer(deps: WebServerDeps) {
     presenceManager.refreshAll();
     panelManager.scheduleRefresh(guildId, 200);
 
+    const actor = getWebActor(res);
     await actionLogs.log({
       guildId,
-      actorId: 'web-admin',
-      actorName: 'Web Admin',
+      actorId: actor.id,
+      actorName: actor.name,
       source: 'web',
       action: '更新伺服器設定',
       details: Object.keys(parsed.data).join(', '),
@@ -695,10 +835,11 @@ export function createWebServer(deps: WebServerDeps) {
     }
     try {
       const result = await panelManager.deployControlPanel(req.params.guildId, channelId);
+      const actor = getWebActor(res);
       await actionLogs.log({
         guildId: req.params.guildId,
-        actorId: 'web-admin',
-        actorName: 'Web Admin',
+        actorId: actor.id,
+        actorName: actor.name,
         source: 'web',
         action: '部署播放狀態控制面板',
         details: `頻道 ID：${channelId}`,
