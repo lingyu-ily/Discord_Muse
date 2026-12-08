@@ -12,8 +12,7 @@ import {
   V2_COLORS,
   createDivider,
   createTextDisplay,
-  formatMarkdownLink,
-  formatQueueTrackLink,
+  formatTrackLink,
   isValidHttpUrl,
   toV2Payload,
   type V2MessagePayload,
@@ -63,7 +62,7 @@ export function renderPlayerPanel(
 
     const headerLines = [
       `-# ${statusLabel}${snap.playingDefaultPlaylist ? ' • 📻 預設播放清單' : ''} • ${snap.voiceChannelName ?? '未連線語音頻道'}`,
-      `### ${formatMarkdownLink(truncate(track.title, 200), track.url)}`,
+      `### ${formatTrackLink(track.title, track.url, 200)}`,
       `**作者**：${truncate(track.author, 80)}　｜　**點歌者**：${truncate(track.requesterName, 40)}`,
       timeText,
     ];
@@ -111,7 +110,7 @@ export function renderPlayerPanel(
           .slice(0, 5)
           .map(
             (q, idx) =>
-              `\`${idx + 1}.\` 🎵 ${formatQueueTrackLink(q.title, q.url, 48)} \`[${formatDuration(q.durationSec)}]\``,
+              `\`${idx + 1}.\` 🎵 ${formatTrackLink(q.title, q.url, 48)} \`[${formatDuration(q.durationSec)}]\``,
           )
           .join('\n') +
         (snap.queue.length > 5

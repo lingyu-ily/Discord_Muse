@@ -20,8 +20,7 @@ import {
   V2_COLORS,
   createDivider,
   createTextDisplay,
-  formatMarkdownLink,
-  formatQueueTrackLink,
+  formatTrackLink,
   toV2Payload,
   type V2MessagePayload,
 } from './v2Components.js';
@@ -40,12 +39,12 @@ export function buildQueueViewPayload(snap: GuildPlayerSnapshot): V2MessagePaylo
           .slice(0, 15)
           .map(
             (q, i) =>
-              `\`${i + 1}.\` ${q.cacheState === 'cached' ? '💾' : '🎵'} ${formatQueueTrackLink(q.title, q.url, 55)} \`[${formatDuration(q.durationSec)}]\``,
+              `\`${i + 1}.\` ${q.cacheState === 'cached' ? '💾' : '🎵'} ${formatTrackLink(q.title, q.url, 55)} \`[${formatDuration(q.durationSec)}]\``,
           )
           .join('\n') + (snap.queue.length > 15 ? `\n\n*...共 ${snap.queue.length} 首曲目*` : '');
 
   const currentLine = snap.currentTrack
-    ? `**正在播放**：${snap.playingDefaultPlaylist ? '📻 ' : ''}${formatMarkdownLink(truncate(snap.currentTrack.title, 65), snap.currentTrack.url)} \`[${formatDuration(snap.currentTrack.durationSec)}]\``
+    ? `**正在播放**：${snap.playingDefaultPlaylist ? '📻 ' : ''}${formatTrackLink(snap.currentTrack.title, snap.currentTrack.url, 65)} \`[${formatDuration(snap.currentTrack.durationSec)}]\``
     : null;
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -80,7 +79,7 @@ export function buildSearchPickerPayload(
     .slice(0, 5)
     .map(
       (r, i) =>
-        `\`${i + 1}.\` ${formatMarkdownLink(truncate(r.title, 52), r.url)} \`[${formatDuration(r.durationSec)}]\``,
+        `\`${i + 1}.\` ${formatTrackLink(r.title, r.url, 52)} \`[${formatDuration(r.durationSec)}]\``,
     )
     .join('\n');
 
@@ -247,7 +246,7 @@ export function buildDefaultPlaylistViewPayload(
       : slice
           .map(
             (t, idx) =>
-              `\`${start + idx + 1}.\` ${t.cacheState === 'cached' ? '💾' : '📻'} ${formatMarkdownLink(truncate(t.title, 52), t.url)} \`[${formatDuration(t.durationSec)}]\``,
+              `\`${start + idx + 1}.\` ${t.cacheState === 'cached' ? '💾' : '📻'} ${formatTrackLink(t.title, t.url, 52)} \`[${formatDuration(t.durationSec)}]\``,
           )
           .join('\n') +
         (totalPages > 1 ? `\n\n*第 ${page} / ${totalPages} 頁（共 ${tracks.length} 首）*` : '');

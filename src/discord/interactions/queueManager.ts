@@ -16,7 +16,7 @@ import {
   V2_COLORS,
   createDivider,
   createTextDisplay,
-  formatMarkdownLink,
+  formatTrackLink,
   toEphemeralV2,
   toV2Payload,
   type V2MessagePayload,
@@ -42,7 +42,7 @@ export function buildEphemeralQueueManagerPayload(
     `### 🗂️ 佇列管理 — 共 ${queue.length} 首`,
     notice ? `> ${notice}` : null,
     snap.currentTrack
-      ? `**正在播放**：${formatMarkdownLink(truncate(snap.currentTrack.title, 70), snap.currentTrack.url)} \`[${formatDuration(snap.currentTrack.durationSec)}]\``
+      ? `**正在播放**：${formatTrackLink(snap.currentTrack.title, snap.currentTrack.url, 70)} \`[${formatDuration(snap.currentTrack.durationSec)}]\``
       : '**正在播放**：無',
     queue.length > 0
       ? `從下方選單勾選一或多首曲目，即可**立即從佇列中移除**（第 ${page + 1} / ${totalPages} 頁）。`

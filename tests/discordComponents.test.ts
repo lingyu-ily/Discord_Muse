@@ -20,6 +20,7 @@ import {
   V2_COLORS,
   buildV2NoticePayload,
   formatMarkdownLink,
+  formatTrackLink,
   toEphemeralV2,
   type V2EphemeralPayload,
   type V2MessagePayload,
@@ -139,6 +140,21 @@ function makeTrack(i: number, thumbnail: string | null = null): Track {
   };
 }
 
+test('song links remove whole emoji sequences before truncating and escaping the label', () => {
+  const url = 'https://example.com/🎵?song=123&list=abc';
+  const cases = [
+    ['🌙 夜曲 🎵', '夜曲'],
+    ['A👩🏽‍🎤B👍🏻C', 'ABC'],
+    ['🇹🇼Track #1️⃣2 ❤️', 'Track #2'],
+    ['🎶 👨‍👩‍👧‍👦', '未命名曲目'],
+    ['第42首 #5 *', '第42首 #5 *'],
+    ['夜曲🌙 [Live]', '夜曲 \\[Live\\]'],
+  ];
+  for (const [title, label] of cases) {
+    assert.equal(formatTrackLink(title, url, 9), `[${label}](<${url}>)`);
+  }
+});
+
 test('Discord Components V2 payloads adhere to Discord API limits and unique custom_ids', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-muse-ui-test-'));
   const db = new AppDatabase(path.join(root, 'test.sqlite'));
@@ -159,7 +175,7 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
       const beforeLive = '歌'.repeat(maxLen - 6);
       const nested = '歌'.repeat(maxLen - 9);
       const cases = [
-        { title: beforeBracket + ' [Live]', label: beforeBracket + '…' },
+        { title: beforeBracket + ' 👩🏽‍🎤[Live]', label: beforeBracket + '…' },
         { title: beforeLive + ' [Live]', label: beforeLive + ' Liv…' },
         { title: beforeLive + '[Live]', label: beforeLive + '\\[Live\\]' },
         { title: nested + ' [a[b]cd]ef', label: nested + ' a\\[b\\]cd…' },

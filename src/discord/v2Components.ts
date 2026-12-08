@@ -62,7 +62,16 @@ export function formatMarkdownLink(label: string, url: string): string {
   return `[${safeLabel}](<${url}>)`;
 }
 
-export function formatQueueTrackLink(title: string, url: string, maxLen: number): string {
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const emoji = /\p{Emoji_Presentation}|\p{Emoji}\uFE0F|[#*0-9]\u20E3/u;
+
+export function formatTrackLink(rawTitle: string, url: string, maxLen: number): string {
+  // Remove the entire grapheme, including any joiners, modifiers, or flag tags.
+  let text = '';
+  for (const { segment } of graphemes.segment(rawTitle)) {
+    if (!emoji.test(segment)) text += segment;
+  }
+  const title = text.trim() || '未命名曲目';
   if (title.length <= maxLen) return formatMarkdownLink(title, url);
 
   const cut = maxLen - 1; // Reserve the last character for the ellipsis.
