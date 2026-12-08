@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { MessageFlags } from 'discord.js';
 import type {
   ButtonInteraction,
   ChatInputCommandInteraction,
@@ -8,9 +9,9 @@ import type {
   TextBasedChannel,
 } from 'discord.js';
 import type { AppDatabase } from '../db/repositories.js';
-import { buildV2NoticePayload, toEphemeralV2 } from '../discord/v2Components.js';
+import { buildV2NoticePayload, toEphemeralV2, type V2NoticeTone } from '../discord/v2Components.js';
 import { buildActionLogPayload } from '../discord/views.js';
-import type { ActionLogEntry, ActionSource } from '../types/music.js';
+import type { ActionLogEntry, ActionReplyMode, ActionSource } from '../types/music.js';
 
 export type ReplyableInteraction =
   | ChatInputCommandInteraction
@@ -71,6 +72,52 @@ export class ActionLogService extends EventEmitter {
     }
   }
 
+  private scheduleNoticeDeletion(
+    interaction: ReplyableInteraction,
+    target: string,
+    ephemeral: boolean,
+    publicAutoDelete: boolean,
+  ): void {
+    if (!interaction.guildId || (!ephemeral && !publicAutoDelete)) return;
+    const settings = this.db.getGuildSettings(interaction.guildId);
+    if (ephemeral && !settings.ephemeralAutoDeleteEnabled) return;
+    const seconds = ephemeral ? settings.ephemeralDeleteSec : settings.actionReplyDeleteSec;
+    setTimeout(() => {
+      void interaction.webhook.deleteMessage(target).catch(() => undefined);
+    }, seconds * 1000).unref?.();
+  }
+
+  async replyNotice(
+    interaction: ReplyableInteraction,
+    message: string,
+    tone?: V2NoticeTone,
+    mode: Exclude<ActionReplyMode, 'silent'> = 'ephemeral',
+  ): Promise<void> {
+    const notice = buildV2NoticePayload(message, tone);
+    const payload = mode === 'ephemeral' ? toEphemeralV2(notice) : notice;
+    const publicAutoDelete = mode === 'channel_autodelete';
+
+    if (interaction.replied) {
+      const sent = await interaction.followUp(payload);
+      this.scheduleNoticeDeletion(interaction, sent.id, sent.flags.has(MessageFlags.Ephemeral), publicAutoDelete);
+    } else if (interaction.deferred) {
+      const sent = await interaction.editReply(notice);
+      this.scheduleNoticeDeletion(interaction, '@original', sent.flags.has(MessageFlags.Ephemeral), publicAutoDelete);
+    } else {
+      await interaction.reply(payload);
+      this.scheduleNoticeDeletion(interaction, '@original', interaction.ephemeral === true, publicAutoDelete);
+    }
+  }
+
+  async updateNotice(
+    interaction: ButtonInteraction | StringSelectMenuInteraction,
+    message: string,
+    tone: V2NoticeTone,
+  ): Promise<void> {
+    await interaction.update(buildV2NoticePayload(message, tone));
+    this.scheduleNoticeDeletion(interaction, '@original', interaction.message.flags.has(MessageFlags.Ephemeral), false);
+  }
+
   /**
    * Sends an action feedback reply to a Discord interaction respecting the guild's
    * configured `actionReplyMode` (ephemeral / channel / channel_autodelete / silent).
@@ -83,8 +130,6 @@ export class ActionLogService extends EventEmitter {
   ): Promise<void> {
     const settings = this.db.getGuildSettings(guildId);
     const mode = options.forceEphemeral ? 'ephemeral' : settings.actionReplyMode;
-    const v2 = buildV2NoticePayload(message);
-    const ephemeralV2 = toEphemeralV2(v2);
 
     try {
       if (mode === 'silent') {
@@ -92,7 +137,7 @@ export class ActionLogService extends EventEmitter {
           if ('deferUpdate' in interaction && typeof interaction.deferUpdate === 'function') {
             await interaction.deferUpdate();
           } else {
-            await interaction.reply(ephemeralV2);
+            await this.replyNotice(interaction, message);
           }
         } else if (interaction.deferred) {
           await interaction.deleteReply().catch(() => undefined);
@@ -100,31 +145,7 @@ export class ActionLogService extends EventEmitter {
         return;
       }
 
-      const isEphemeral = mode === 'ephemeral';
-      const payload = isEphemeral ? ephemeralV2 : v2;
-
-      if (interaction.deferred) {
-        const msg = await interaction.editReply(v2);
-        if (mode === 'channel_autodelete' && !isEphemeral) {
-          setTimeout(() => {
-            msg.delete().catch(() => undefined);
-          }, settings.actionReplyDeleteSec * 1000).unref?.();
-        }
-      } else if (interaction.replied) {
-        const msg = await interaction.followUp(payload);
-        if (mode === 'channel_autodelete' && !isEphemeral) {
-          setTimeout(() => {
-            msg.delete().catch(() => undefined);
-          }, settings.actionReplyDeleteSec * 1000).unref?.();
-        }
-      } else {
-        await interaction.reply(payload);
-        if (mode === 'channel_autodelete' && !isEphemeral) {
-          setTimeout(() => {
-            interaction.deleteReply().catch(() => undefined);
-          }, settings.actionReplyDeleteSec * 1000).unref?.();
-        }
-      }
+      await this.replyNotice(interaction, message, undefined, mode);
     } catch (err) {
       console.warn('[ActionLogService] 回覆互動失敗:', (err as Error).message);
     }

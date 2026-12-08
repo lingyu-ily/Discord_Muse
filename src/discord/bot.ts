@@ -582,6 +582,7 @@ export class DiscordBot {
           await handlePlaylistPickerInteraction(
             interaction,
             this.playlistStore,
+            this.actionLogs,
             (sess, entries, inter) => this.enqueuePlaylistSelection(sess, entries, inter),
             (sess, inter) => this.scheduleControlPickerCleanup(sess.id, sess.guildId, inter),
           )
@@ -605,6 +606,7 @@ export class DiscordBot {
           await handlePlaylistPickerInteraction(
             interaction,
             this.playlistStore,
+            this.actionLogs,
             (sess, entries, inter) => this.enqueuePlaylistSelection(sess, entries, inter),
             (sess, inter) => this.scheduleControlPickerCleanup(sess.id, sess.guildId, inter),
           )
@@ -625,14 +627,8 @@ export class DiscordBot {
     } catch (err) {
       console.error('[Discord] 處理互動發生錯誤:', err);
       if (interaction.isRepliable()) {
-        const notice = buildV2NoticePayload(`❌ 操作失敗：${(err as Error).message}`, 'error');
-        if (interaction.deferred) {
-          await interaction.editReply(notice).catch(() => undefined);
-        } else if (interaction.replied) {
-          await interaction.followUp(toEphemeralV2(notice)).catch(() => undefined);
-        } else {
-          await interaction.reply(toEphemeralV2(notice)).catch(() => undefined);
-        }
+        await this.actionLogs.replyNotice(interaction, `❌ 操作失敗：${(err as Error).message}`, 'error')
+          .catch(() => undefined);
       }
     }
   }
@@ -684,11 +680,10 @@ export class DiscordBot {
         details: summary,
       });
 
-      await interaction.update(
-        buildV2NoticePayload(
-          added.length > 0 ? `✅ ${summary}` : `⚠️ 未新增任何新曲目${extraText}`,
-          added.length > 0 ? 'success' : 'warning',
-        ),
+      await this.actionLogs.updateNotice(
+        interaction,
+        added.length > 0 ? `✅ ${summary}` : `⚠️ 未新增任何新曲目${extraText}`,
+        added.length > 0 ? 'success' : 'warning',
       );
       return true;
     }
@@ -698,7 +693,7 @@ export class DiscordBot {
       session.guildId,
     );
     if (sameVcErr) {
-      await interaction.reply(toEphemeralV2(buildV2NoticePayload(sameVcErr, 'warning')));
+      await this.actionLogs.replyNotice(interaction, sameVcErr, 'warning');
       return false;
     }
 
@@ -727,9 +722,7 @@ export class DiscordBot {
       details: summary,
     });
 
-    await interaction.update(
-      buildV2NoticePayload(`✅ ${summary}（已排程背景預先緩存）`, 'success'),
-    );
+    await this.actionLogs.updateNotice(interaction, `✅ ${summary}（已排程背景預先緩存）`, 'success');
 
     // If this picker lived inside the dedicated control channel as a normal message, clean it & source link up after 6s
     this.scheduleControlPickerCleanup(session.id, session.guildId, interaction);
@@ -771,7 +764,7 @@ export class DiscordBot {
     if (action === 'add_modal') {
       const sameVcErr = this.checkSameVoiceChannel(member, guildId);
       if (sameVcErr) {
-        await interaction.reply(toEphemeralV2(buildV2NoticePayload(sameVcErr, 'warning')));
+        await this.actionLogs.replyNotice(interaction, sameVcErr, 'warning');
         return;
       }
       const modal = new ModalBuilder()
@@ -795,7 +788,7 @@ export class DiscordBot {
       const target = this.resolvePanelJoinTarget(member, player.getVoiceChannelId());
       if ('message' in target) {
         this.panelManager.scheduleRefresh(guildId, 100);
-        await interaction.reply(toEphemeralV2(buildV2NoticePayload(target.message, target.style)));
+        await this.actionLogs.replyNotice(interaction, target.message, target.style);
         return;
       }
 
@@ -807,7 +800,7 @@ export class DiscordBot {
       const latestTarget = this.resolvePanelJoinTarget(member, player.getVoiceChannelId());
       if ('message' in latestTarget) {
         this.panelManager.scheduleRefresh(guildId, 100);
-        await interaction.editReply(buildV2NoticePayload(latestTarget.message, latestTarget.style));
+        await this.actionLogs.replyNotice(interaction, latestTarget.message, latestTarget.style);
         return;
       }
 
@@ -838,7 +831,7 @@ export class DiscordBot {
 
     const permErr = this.checkPlaybackControlAccess(member, guildId);
     if (permErr) {
-      await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+      await this.actionLogs.replyNotice(interaction, permErr, 'warning');
       return;
     }
 
@@ -940,9 +933,7 @@ export class DiscordBot {
     if (analysis.isPlaylist) {
       const playlist = await this.ytdlp.inspectPlaylist(query);
       if (playlist.entries.length === 0) {
-        await interaction.editReply(
-          buildV2NoticePayload('❌ 此合輯連結中找不到任何可播放的曲目。', 'error'),
-        );
+        await this.actionLogs.replyNotice(interaction, '❌ 此合輯連結中找不到任何可播放的曲目。', 'error');
         return;
       }
       const session = this.playlistStore.create({
@@ -964,9 +955,7 @@ export class DiscordBot {
     const { added } = player.enqueue([track], playNext);
 
     if (added.length === 0) {
-      await interaction.editReply(
-        buildV2NoticePayload('⚠️ 佇列已達上限，無法新增曲目。', 'warning'),
-      );
+      await this.actionLogs.replyNotice(interaction, '⚠️ 佇列已達上限，無法新增曲目。', 'warning');
       return;
     }
 
@@ -990,15 +979,11 @@ export class DiscordBot {
     const sessionId = interaction.customId.replace('searchpick:', '');
     const sess = this.searchSessions.get(sessionId);
     if (!sess) {
-      await interaction.reply(
-        toEphemeralV2(buildV2NoticePayload('⚠️ 搜尋選單已過期，請重新搜尋。', 'warning')),
-      );
+      await this.actionLogs.replyNotice(interaction, '⚠️ 搜尋選單已過期，請重新搜尋。', 'warning');
       return;
     }
     if (interaction.user.id !== sess.userId) {
-      await interaction.reply(
-        toEphemeralV2(buildV2NoticePayload('⚠️ 只有發起搜尋的使用者可以選擇。', 'warning')),
-      );
+      await this.actionLogs.replyNotice(interaction, '⚠️ 只有發起搜尋的使用者可以選擇。', 'warning');
       return;
     }
 
@@ -1007,7 +992,7 @@ export class DiscordBot {
       sess.guildId,
     );
     if (sameVcErr) {
-      await interaction.reply(toEphemeralV2(buildV2NoticePayload(sameVcErr, 'warning')));
+      await this.actionLogs.replyNotice(interaction, sameVcErr, 'warning');
       return;
     }
 
@@ -1036,16 +1021,14 @@ export class DiscordBot {
       details: summary,
     });
 
-    await interaction.update(buildV2NoticePayload(`✅ ${summary}`, 'success'));
+    await this.actionLogs.updateNotice(interaction, `✅ ${summary}`, 'success');
   }
 
   // ==================== Slash Commands ====================
 
   private async handleSlashCommand(interaction: ChatInputCommandInteraction): Promise<void> {
     if (!interaction.guildId || !interaction.member) {
-      await interaction.reply(
-        toEphemeralV2(buildV2NoticePayload('❌ 此指令僅限在伺服器中使用。', 'error')),
-      );
+      await this.actionLogs.replyNotice(interaction, '❌ 此指令僅限在伺服器中使用。', 'error');
       return;
     }
 
@@ -1068,7 +1051,7 @@ export class DiscordBot {
         const voiceChannel = await this.ensureUserVoiceAndJoin(member, guildId);
         const results = await this.ytdlp.searchTracks(query, 10);
         if (results.length === 0) {
-          await interaction.editReply(buildV2NoticePayload('❌ 找不到相關歌曲。', 'error'));
+          await this.actionLogs.replyNotice(interaction, '❌ 找不到相關歌曲。', 'error');
           return;
         }
         const sessionId = crypto.randomBytes(6).toString('hex');
@@ -1101,7 +1084,7 @@ export class DiscordBot {
       case 'leave': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         player.disconnect(false);
@@ -1120,7 +1103,7 @@ export class DiscordBot {
       case 'pause': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const ok = player.pause();
@@ -1135,7 +1118,7 @@ export class DiscordBot {
       case 'resume': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const ok = player.resume();
@@ -1150,7 +1133,7 @@ export class DiscordBot {
       case 'skip': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const count = interaction.options.getInteger('count') ?? 1;
@@ -1166,7 +1149,7 @@ export class DiscordBot {
       case 'previous': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const prev = await player.previous();
@@ -1181,7 +1164,7 @@ export class DiscordBot {
       case 'stop': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         player.stop();
@@ -1193,17 +1176,13 @@ export class DiscordBot {
       case 'seek': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const raw = interaction.options.getString('time', true);
         const sec = parseTimeToSeconds(raw);
         if (sec === null) {
-          await interaction.reply(
-            toEphemeralV2(
-              buildV2NoticePayload('❌ 時間格式不正確，請輸入例如 `1:30` 或 `90`。', 'error'),
-            ),
-          );
+          await this.actionLogs.replyNotice(interaction, '❌ 時間格式不正確，請輸入例如 `1:30` 或 `90`。', 'error');
           return;
         }
         const ok = await player.seek(sec);
@@ -1218,7 +1197,7 @@ export class DiscordBot {
       case 'volume': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const vol = player.setVolume(interaction.options.getInteger('percent', true));
@@ -1230,7 +1209,7 @@ export class DiscordBot {
       case 'loop': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const mode = interaction.options.getString('mode', true) as LoopMode;
@@ -1244,7 +1223,7 @@ export class DiscordBot {
       case 'shuffle': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const count = player.shuffleQueue();
@@ -1270,15 +1249,13 @@ export class DiscordBot {
       case 'remove': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const index = interaction.options.getInteger('index', true) - 1;
         const removed = player.removeTracksByIndices([index]);
         if (removed.length === 0) {
-          await interaction.reply(
-            toEphemeralV2(buildV2NoticePayload('⚠️ 找不到該序號的曲目。', 'warning')),
-          );
+          await this.actionLogs.replyNotice(interaction, '⚠️ 找不到該序號的曲目。', 'warning');
           return;
         }
         const msg = `🗑️ 已移除第 ${index + 1} 首：**${truncate(removed[0].title, 60)}**`;
@@ -1290,7 +1267,7 @@ export class DiscordBot {
       case 'move': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const from = interaction.options.getInteger('from', true) - 1;
@@ -1307,7 +1284,7 @@ export class DiscordBot {
       case 'clear': {
         const permErr = this.checkPlaybackControlAccess(member, guildId);
         if (permErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, permErr, 'warning');
           return;
         }
         const count = player.clearQueue();
@@ -1336,13 +1313,10 @@ export class DiscordBot {
             action: '清理音樂緩存',
             details: `移除 ${res.removedCount} 筆未使用緩存，釋放 ${formatBytes(res.freedBytes)}`,
           });
-          await interaction.reply(
-            toEphemeralV2(
-              buildV2NoticePayload(
-                `🧹 已清理 **${res.removedCount}** 個未使用的緩存檔案，共釋放 **${formatBytes(res.freedBytes)}**。`,
-                'success',
-              ),
-            ),
+          await this.actionLogs.replyNotice(
+            interaction,
+            `🧹 已清理 **${res.removedCount}** 個未使用的緩存檔案，共釋放 **${formatBytes(res.freedBytes)}**。`,
+            'success',
           );
         }
         return;
@@ -1351,9 +1325,7 @@ export class DiscordBot {
       case 'setup-channel': {
         const target = interaction.options.getChannel('channel') ?? interaction.channel;
         if (!target || target.type !== ChannelType.GuildText) {
-          await interaction.reply(
-            toEphemeralV2(buildV2NoticePayload('❌ 請選擇一個文字頻道。', 'error')),
-          );
+          await this.actionLogs.replyNotice(interaction, '❌ 請選擇一個文字頻道。', 'error');
           return;
         }
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -1366,11 +1338,10 @@ export class DiscordBot {
           action: '設定播放狀態控制頻道',
           details: `已於 <#${target.id}> 部署常駐播放狀態控制面板`,
         });
-        await interaction.editReply(
-          buildV2NoticePayload(
-            `✅ 已於 <#${target.id}> 部署常駐「播放狀態控制面板」！使用者可直接於該頻道底部輸入欄貼上連結點歌。`,
-            'success',
-          ),
+        await this.actionLogs.replyNotice(
+          interaction,
+          `✅ 已於 <#${target.id}> 部署常駐「播放狀態控制面板」！使用者可直接於該頻道底部輸入欄貼上連結點歌。`,
+          'success',
         );
         return;
       }
@@ -1406,7 +1377,7 @@ export class DiscordBot {
 
     const permErr = this.checkControlPermission(member, guildId);
     if (permErr) {
-      await interaction.reply(toEphemeralV2(buildV2NoticePayload(permErr, 'warning')));
+      await this.actionLogs.replyNotice(interaction, permErr, 'warning');
       return;
     }
 
@@ -1419,9 +1390,7 @@ export class DiscordBot {
       if (analysis.isPlaylist) {
         const playlist = await this.ytdlp.inspectPlaylist(query);
         if (playlist.entries.length === 0) {
-          await interaction.editReply(
-            buildV2NoticePayload('❌ 此合輯連結中找不到任何可播放的曲目。', 'error'),
-          );
+          await this.actionLogs.replyNotice(interaction, '❌ 此合輯連結中找不到任何可播放的曲目。', 'error');
           return;
         }
         if (!importAll) {
@@ -1469,7 +1438,7 @@ export class DiscordBot {
           action: '匯入預設播放清單',
           details: msg,
         });
-        await interaction.editReply(buildV2NoticePayload(msg, added.length > 0 ? 'success' : 'warning'));
+        await this.actionLogs.replyNotice(interaction, msg, added.length > 0 ? 'success' : 'warning');
         return;
       }
 
@@ -1494,7 +1463,7 @@ export class DiscordBot {
 
       if (added.length === 0) {
         const reason = skippedDuplicates > 0 ? '此曲目已存在於預設播放清單中。' : '預設播放清單已達 500 首上限。';
-        await interaction.editReply(buildV2NoticePayload(`⚠️ ${reason}`, 'warning'));
+        await this.actionLogs.replyNotice(interaction, `⚠️ ${reason}`, 'warning');
         return;
       }
 
@@ -1510,7 +1479,7 @@ export class DiscordBot {
         action: '新增預設播放清單曲目',
         details: `${track.title} (${formatDuration(track.durationSec)})`,
       });
-      await interaction.editReply(buildV2NoticePayload(msg, 'success'));
+      await this.actionLogs.replyNotice(interaction, msg, 'success');
       return;
     }
 
@@ -1518,9 +1487,7 @@ export class DiscordBot {
       const index = interaction.options.getInteger('index', true) - 1;
       const removed = this.db.removeDefaultPlaylistTrackByIndex(guildId, index);
       if (!removed) {
-        await interaction.reply(
-          toEphemeralV2(buildV2NoticePayload('⚠️ 找不到該序號的預設清單曲目。', 'warning')),
-        );
+        await this.actionLogs.replyNotice(interaction, '⚠️ 找不到該序號的預設清單曲目。', 'warning');
         return;
       }
       player.onDefaultPlaylistChanged();
@@ -1586,9 +1553,7 @@ export class DiscordBot {
         action: '更新預設播放清單設定',
         details: summary,
       });
-      await interaction.reply(
-        toEphemeralV2(buildV2NoticePayload(`✅ 已更新預設播放清單設定！\n${summary}`, 'success')),
-      );
+      await this.actionLogs.replyNotice(interaction, `✅ 已更新預設播放清單設定！\n${summary}`, 'success');
       return;
     }
 
@@ -1598,7 +1563,7 @@ export class DiscordBot {
       } else {
         const sameVcErr = this.checkSameVoiceChannel(member, guildId);
         if (sameVcErr) {
-          await interaction.reply(toEphemeralV2(buildV2NoticePayload(sameVcErr, 'warning')));
+          await this.actionLogs.replyNotice(interaction, sameVcErr, 'warning');
           return;
         }
       }
@@ -1674,14 +1639,7 @@ export class DiscordBot {
         action: '更新播放設定',
         details: JSON.stringify(patch),
       });
-      await interaction.reply(
-        toEphemeralV2(
-          buildV2NoticePayload(
-            `✅ 已更新播放設定！${normChanged ? '（標準化音量設定已套用至音訊管線）' : ''}`,
-            'success',
-          ),
-        ),
-      );
+      await this.actionLogs.replyNotice(interaction, `✅ 已更新播放設定！${normChanged ? '（標準化音量設定已套用至音訊管線）' : ''}`, 'success');
       return;
     }
 
@@ -1724,9 +1682,7 @@ export class DiscordBot {
         action: '更新淡出淡入設定',
         details: summary,
       });
-      await interaction.reply(
-        toEphemeralV2(buildV2NoticePayload(`✅ 已更新淡出淡入設定！\n${summary}`, 'success')),
-      );
+      await this.actionLogs.replyNotice(interaction, `✅ 已更新淡出淡入設定！\n${summary}`, 'success');
       return;
     }
 
@@ -1734,6 +1690,8 @@ export class DiscordBot {
       const patch: Record<string, unknown> = {};
       const replyMode = interaction.options.getString('reply_mode') as ActionReplyMode | null;
       const deleteSec = interaction.options.getInteger('reply_delete_sec');
+      const ephemeralAutoDelete = interaction.options.getBoolean('ephemeral_auto_delete');
+      const ephemeralDeleteSec = interaction.options.getInteger('ephemeral_delete_sec');
       const logChannel = interaction.options.getChannel('log_channel');
       const logEnabled = interaction.options.getBoolean('log_enabled');
       const directReq = interaction.options.getBoolean('control_direct_request');
@@ -1741,6 +1699,8 @@ export class DiscordBot {
 
       if (replyMode !== null) patch.actionReplyMode = replyMode;
       if (deleteSec !== null) patch.actionReplyDeleteSec = deleteSec;
+      if (ephemeralAutoDelete !== null) patch.ephemeralAutoDeleteEnabled = ephemeralAutoDelete;
+      if (ephemeralDeleteSec !== null) patch.ephemeralDeleteSec = ephemeralDeleteSec;
       if (logChannel) patch.logChannelId = logChannel.id;
       if (logEnabled !== null) patch.logEnabled = logEnabled;
       if (directReq !== null) patch.controlChannelDirectRequest = directReq;
@@ -1757,9 +1717,7 @@ export class DiscordBot {
         action: '更新頻道與紀錄設定',
         details: JSON.stringify(patch),
       });
-      await interaction.reply(
-        toEphemeralV2(buildV2NoticePayload('✅ 已更新頻道與操作紀錄設定！', 'success')),
-      );
+      await this.actionLogs.replyNotice(interaction, '✅ 已更新頻道與操作紀錄設定！', 'success');
       return;
     }
 
@@ -1787,9 +1745,7 @@ export class DiscordBot {
         action: '更新 RPC 顯示設定',
         details: JSON.stringify({ ...guildPatch, botPresence }),
       });
-      await interaction.reply(
-        toEphemeralV2(buildV2NoticePayload('✅ 已更新 RPC 播放狀態顯示設定！', 'success')),
-      );
+      await this.actionLogs.replyNotice(interaction, '✅ 已更新 RPC 播放狀態顯示設定！', 'success');
     }
   }
 }

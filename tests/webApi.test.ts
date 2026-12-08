@@ -90,6 +90,8 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
         normalizeTargetLufs: -12,
         emptyChannelTimeoutSec: 90,
         actionReplyMode: 'channel_autodelete',
+        ephemeralAutoDeleteEnabled: true,
+        ephemeralDeleteSec: 2,
         voiceStatusEnabled: true,
         controlPanelRemoveReactions: false,
         requireSameVoiceChannel: true,
@@ -109,6 +111,9 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
     assert.equal(guildSettings.normalizeTargetLufs, -12);
     assert.equal(guildSettings.emptyChannelTimeoutSec, 90);
     assert.equal(guildSettings.actionReplyMode, 'channel_autodelete');
+    assert.equal(guildSettings.ephemeralAutoDeleteEnabled, true);
+    assert.equal(guildSettings.ephemeralDeleteSec, 2);
+    assert.equal(guildSettings.actionReplyDeleteSec, 10);
     assert.equal(guildSettings.controlPanelRemoveReactions, false);
     assert.equal(guildSettings.requireSameVoiceChannel, true);
     assert.equal(guildSettings.defaultPlaylistEnabled, true);
@@ -133,6 +138,25 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
       }),
     });
     assert.equal(badFade.status, 400);
+
+    const settingsUrl = `${baseUrl}/api/guilds/guild-1/settings`;
+    const headers = { 'Content-Type': 'application/json', Cookie: setCookie.split(';')[0] };
+    for (const ephemeralDeleteSec of [1, 301, 2.5]) {
+      const response = await fetch(settingsUrl, {
+        method: 'PUT', headers, body: JSON.stringify({ ephemeralDeleteSec }),
+      });
+      assert.equal(response.status, 400);
+    }
+    for (const patch of [{ ephemeralDeleteSec: 300 }, { ephemeralAutoDeleteEnabled: false }]) {
+      const response = await fetch(settingsUrl, { method: 'PUT', headers, body: JSON.stringify(patch) });
+      assert.equal(response.status, 200);
+    }
+    const saved = await (await fetch(settingsUrl, { headers })).json();
+    assert.equal(saved.ephemeralAutoDeleteEnabled, false);
+    assert.equal(saved.ephemeralDeleteSec, 300);
+    const other = db.getGuildSettings('guild-2');
+    assert.equal(other.ephemeralAutoDeleteEnabled, false);
+    assert.equal(other.ephemeralDeleteSec, 10);
 
     // 6. Bearer token also authorizes global RPC settings update
     const putGlobal = await fetch(`${baseUrl}/api/global/settings`, {

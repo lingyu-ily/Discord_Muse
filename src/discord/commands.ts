@@ -284,7 +284,13 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
               ),
           )
           .addIntegerOption((opt) =>
-            opt.setName('reply_delete_sec').setDescription('自動刪除秒數 (2-300)').setMinValue(2).setMaxValue(300),
+            opt.setName('reply_delete_sec').setDescription('公開回覆自動刪除秒數 (2-300)').setMinValue(2).setMaxValue(300),
+          )
+          .addBooleanOption((opt) =>
+            opt.setName('ephemeral_auto_delete').setDescription('啟用或停用私人操作通知自動刪除'),
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('ephemeral_delete_sec').setDescription('私人通知自動刪除秒數 (2-300)').setMinValue(2).setMaxValue(300),
           )
           .addChannelOption((opt) =>
             opt

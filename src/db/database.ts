@@ -28,6 +28,8 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       control_panel_remove_reactions INTEGER NOT NULL DEFAULT 1,
       action_reply_mode TEXT NOT NULL DEFAULT 'ephemeral',
       action_reply_delete_sec INTEGER NOT NULL DEFAULT 10,
+      ephemeral_auto_delete_enabled INTEGER NOT NULL DEFAULT 0,
+      ephemeral_delete_sec INTEGER NOT NULL DEFAULT 10,
       log_channel_id TEXT,
       log_enabled INTEGER NOT NULL DEFAULT 0,
       log_sources_json TEXT NOT NULL DEFAULT '["discord","web","system"]',
@@ -116,6 +118,12 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
     db.exec(
       'ALTER TABLE guild_settings ADD COLUMN control_panel_remove_reactions INTEGER NOT NULL DEFAULT 1',
     );
+  }
+  if (!guildCols.some((c) => c.name === 'ephemeral_auto_delete_enabled')) {
+    db.exec('ALTER TABLE guild_settings ADD COLUMN ephemeral_auto_delete_enabled INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!guildCols.some((c) => c.name === 'ephemeral_delete_sec')) {
+    db.exec('ALTER TABLE guild_settings ADD COLUMN ephemeral_delete_sec INTEGER NOT NULL DEFAULT 10');
   }
   if (!guildCols.some((c) => c.name === 'default_playlist_enabled')) {
     db.exec(

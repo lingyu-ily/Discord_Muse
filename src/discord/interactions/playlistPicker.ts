@@ -12,15 +12,14 @@ import {
   type StringSelectMenuInteraction,
 } from 'discord.js';
 import type { PlaylistEntry, PlaylistInspection, Track } from '../../types/music.js';
+import type { ActionLogService } from '../../services/actionLogService.js';
 import { formatDuration, truncate } from '../../utils/format.js';
 import {
   V2_COLORS,
-  buildV2NoticePayload,
   createDivider,
   createTextDisplay,
   formatMarkdownLink,
   isValidHttpUrl,
-  toEphemeralV2,
   toV2Payload,
   type V2MessagePayload,
 } from '../v2Components.js';
@@ -218,6 +217,7 @@ export function buildPlaylistPickerPayload(
 export async function handlePlaylistPickerInteraction(
   interaction: ButtonInteraction | StringSelectMenuInteraction,
   store: PlaylistPickerStore,
+  actionLogs: ActionLogService,
   onConfirmEntries: (
     session: PlaylistPickerSession,
     entries: PlaylistEntry[],
@@ -234,26 +234,18 @@ export async function handlePlaylistPickerInteraction(
   const session = store.get(sessionId);
 
   if (!session) {
-    await interaction.reply(
-      toEphemeralV2(
-        buildV2NoticePayload('⚠️ 此合輯選擇選單已過期，請重新貼上連結。', 'warning'),
-      ),
-    );
+    await actionLogs.replyNotice(interaction, '⚠️ 此合輯選擇選單已過期，請重新貼上連結。', 'warning');
     return true;
   }
 
   if (interaction.user.id !== session.userId) {
-    await interaction.reply(
-      toEphemeralV2(
-        buildV2NoticePayload('⚠️ 只有發起此點歌的使用者可以操作這份合輯選單。', 'warning'),
-      ),
-    );
+    await actionLogs.replyNotice(interaction, '⚠️ 只有發起此點歌的使用者可以操作這份合輯選單。', 'warning');
     return true;
   }
 
   if (action === 'cancel') {
     store.delete(session.id);
-    await interaction.update(buildV2NoticePayload('❌ 已取消加入合輯。', 'idle'));
+    await actionLogs.updateNotice(interaction, '❌ 已取消加入合輯。', 'idle');
     await onCancel?.(session, interaction);
     return true;
   }
@@ -281,9 +273,7 @@ export async function handlePlaylistPickerInteraction(
   }
 
   if (chosen.length === 0) {
-    await interaction.reply(
-      toEphemeralV2(buildV2NoticePayload('⚠️ 未選取任何有效曲目。', 'warning')),
-    );
+    await actionLogs.replyNotice(interaction, '⚠️ 未選取任何有效曲目。', 'warning');
     return true;
   }
 

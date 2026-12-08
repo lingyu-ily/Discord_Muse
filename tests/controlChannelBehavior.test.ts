@@ -12,6 +12,7 @@ import { YtDlpService } from '../src/audio/ytdlp.js';
 import { loadConfig } from '../src/config.js';
 import { AppDatabase } from '../src/db/repositories.js';
 import { DiscordBot } from '../src/discord/bot.js';
+import { handlePlaylistPickerInteraction, PlaylistPickerStore } from '../src/discord/interactions/playlistPicker.js';
 import { ControlPanelManager } from '../src/discord/panelManager.js';
 import { PresenceManager } from '../src/discord/presenceManager.js';
 import { ActionLogService } from '../src/services/actionLogService.js';
@@ -199,6 +200,8 @@ test('SQLite migration adds control_panel_remove_reactions with default true on 
     try {
       const migrated = db.getGuildSettings('g-legacy');
       assert.equal(migrated.controlChannelId, 'ch-1');
+      assert.equal(migrated.ephemeralAutoDeleteEnabled, false);
+      assert.equal(migrated.ephemeralDeleteSec, 10);
       assert.equal(migrated.controlPanelRemoveReactions, true);
       assert.equal(migrated.requireSameVoiceChannel, false);
 
@@ -221,6 +224,101 @@ test('SQLite migration adds control_panel_remove_reactions with default true on 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Notice timers start on delivery and target the actual private reply', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  const service = new ActionLogService(db);
+  const guildId = 'notice-guild';
+  const deleted: string[] = [];
+  const webhook = {
+    deleteMessage: async (target: string) => {
+      deleted.push(target);
+      throw new Error('Message already dismissed');
+    },
+  };
+  const message = (ephemeral: boolean) => ({
+    id: 'followup-id',
+    flags: { has: (flag: MessageFlags) => ephemeral && flag === MessageFlags.Ephemeral },
+  });
+  const first: any = { guildId, webhook, ephemeral: true, reply: async () => {} };
+  await service.replyNotice(first, 'disabled');
+  db.updateGuildSettings(guildId, {
+    ephemeralAutoDeleteEnabled: true, ephemeralDeleteSec: 3, actionReplyDeleteSec: 8,
+  });
+  await assert.rejects(service.replyNotice({ ...first, reply: async () => { throw Error('send failed'); } }, 'failed'));
+  await service.replyNotice(first, 'first');
+  const deferred = { ...first, deferred: true, editReply: async () => message(true) };
+  // Defer locked the visibility to private even though the guild requests public feedback.
+  await service.replyNotice(deferred, 'edited', undefined, 'channel_autodelete');
+  await service.replyNotice({ ...deferred, editReply: async () => message(false) }, 'public edit');
+  await service.replyNotice({ ...first, ephemeral: false }, 'public auto-delete', undefined, 'channel_autodelete');
+
+  let deliver!: () => void;
+  const delivery = new Promise<void>((resolve) => { deliver = resolve; });
+  const followUp = async () => { await delivery; return message(true); };
+  const pending = service.replyNotice({ ...deferred, replied: true, followUp }, 'followup');
+  t.mock.timers.tick(2999);
+  assert.deepEqual(deleted, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(deleted, ['@original', '@original']);
+  deliver();
+  await pending;
+  db.updateGuildSettings(guildId, { ephemeralAutoDeleteEnabled: false });
+  t.mock.timers.tick(2999);
+  assert.equal(deleted.length, 2);
+  t.mock.timers.tick(1);
+  assert.deepEqual(deleted.slice(2), ['followup-id']);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(deleted.slice(2), ['followup-id', '@original']);
+});
+
+test('Slash settings and picker navigation keep views open until a private result is delivered', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { db, bot, cleanup } = createTestHarness();
+  t.after(cleanup);
+  const guildId = 'g-menu';
+  const deleted: string[] = [];
+  const webhookFor = (name: string) => ({
+    deleteMessage: async (id: string) => { deleted.push(`${name}/${id}`); },
+  });
+  const replies: string[] = [];
+  const settingsCommand = (sub: string) => ({
+    commandName: 'settings', guildId, member: {}, user: { id: 'alice', username: 'Alice' },
+    isChatInputCommand: () => true, ephemeral: true, webhook: webhookFor(sub),
+    options: {
+      getSubcommand: () => sub, getChannel: () => null, getString: () => null,
+      getInteger: (key: string) => key === 'ephemeral_delete_sec' ? 2 : null,
+      getBoolean: (key: string) => key === 'ephemeral_auto_delete' ? true : null,
+    },
+    reply: async (payload: any) => { replies.push(JSON.stringify(payload.components)); },
+  });
+  await (bot as any).handleInteraction(settingsCommand('channels'));
+  assert.equal(db.getGuildSettings(guildId).ephemeralDeleteSec, 2);
+  await (bot as any).handleInteraction(settingsCommand('view'));
+  assert.ok(replies.at(-1)?.includes('私人通知自動刪除：開啟（2 秒）'));
+
+  const store = new PlaylistPickerStore();
+  const session = store.create({
+    guildId, userId: 'alice', userName: 'Alice', playlist: makeFakePlaylist(), voiceChannelId: 'vc',
+    target: 'queue',
+  });
+  const service = new ActionLogService(db);
+  const button = (action: string) => ({
+    guildId, user: { id: 'alice' }, customId: `plpick:${action}:${session.id}:0`,
+    isButton: () => true, update: async () => {}, webhook: webhookFor(action),
+    message: { flags: { has: (flag: MessageFlags) => flag === MessageFlags.Ephemeral } },
+  });
+  await handlePlaylistPickerInteraction(button('page') as any, store, service, async () => {});
+  t.mock.timers.tick(2000);
+  assert.deepEqual(deleted, ['channels/@original']);
+  await handlePlaylistPickerInteraction(button('cancel') as any, store, service, async () => {});
+  t.mock.timers.tick(1999);
+  assert.equal(deleted.length, 1);
+  t.mock.timers.tick(1);
+  assert.deepEqual(deleted, ['channels/@original', 'cancel/@original']);
 });
 
 test('Control channel direct link stays visible and deletes together with notice', async (t) => {
@@ -566,7 +664,7 @@ test('Player panel join button handles missing voice, joinable check, successful
         },
         editReply: async (payload: any) => {
           edits.push(payload);
-          return { delete: async () => undefined };
+          return { flags: { has: (flag: MessageFlags) => deferArgs.at(-1)?.flags === flag } };
         },
       };
       return { interaction, replies, edits, deferArgs };
@@ -827,8 +925,9 @@ test('Per-guild requireSameVoiceChannel enforces same voice channel across butto
         isStringSelectMenu: () => false,
         isModalSubmit: () => false,
         isRepliable: () => true,
-        deferReply: async () => {
+        deferReply: async (options?: { flags?: MessageFlags }) => {
           interaction.deferred = true;
+          interaction.ephemeral = options?.flags === MessageFlags.Ephemeral;
         },
         reply: async (payload: any) => {
           interaction.replied = true;
@@ -837,7 +936,7 @@ test('Per-guild requireSameVoiceChannel enforces same voice channel across butto
         },
         editReply: async (payload: any) => {
           edits.push(payload);
-          return payload;
+          return { flags: { has: (flag: MessageFlags) => interaction.ephemeral && flag === MessageFlags.Ephemeral } };
         },
       };
       return { interaction, replies, edits };

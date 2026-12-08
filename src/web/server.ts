@@ -48,6 +48,8 @@ const guildSettingsPatchSchema = z.object({
   controlPanelRemoveReactions: z.boolean().optional(),
   actionReplyMode: z.enum(['ephemeral', 'channel', 'channel_autodelete', 'silent']).optional(),
   actionReplyDeleteSec: z.number().int().min(2).max(300).optional(),
+  ephemeralAutoDeleteEnabled: z.boolean().optional(),
+  ephemeralDeleteSec: z.number().int().min(2).max(300).optional(),
   logChannelId: z.string().nullable().optional(),
   logEnabled: z.boolean().optional(),
   logSources: z.array(z.enum(['discord', 'web', 'system'])).optional(),

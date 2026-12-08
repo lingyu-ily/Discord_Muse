@@ -97,6 +97,8 @@ export interface GuildSettings {
   controlPanelRemoveReactions: boolean;
   actionReplyMode: ActionReplyMode;
   actionReplyDeleteSec: number;
+  ephemeralAutoDeleteEnabled: boolean;
+  ephemeralDeleteSec: number;
   logChannelId: string | null;
   logEnabled: boolean;
   logSources: ActionSource[];

@@ -14,7 +14,6 @@ import type { ActionLogService } from '../../services/actionLogService.js';
 import { formatDuration, truncate } from '../../utils/format.js';
 import {
   V2_COLORS,
-  buildV2NoticePayload,
   createDivider,
   createTextDisplay,
   formatMarkdownLink,
@@ -146,7 +145,7 @@ export async function handleQueueManagerInteraction(
   if (interaction.isStringSelectMenu() && action === 'remove') {
     const denyReason = checkActionAllowed?.(interaction) ?? null;
     if (denyReason) {
-      await interaction.reply(toEphemeralV2(buildV2NoticePayload(denyReason, 'warning')));
+      await actionLogs.replyNotice(interaction, denyReason, 'warning');
       return true;
     }
     const removed = player.removeTracksByIds(interaction.values);
@@ -189,7 +188,7 @@ export async function handleQueueManagerInteraction(
     if (action === 'shuffle') {
       const denyReason = checkActionAllowed?.(interaction) ?? null;
       if (denyReason) {
-        await interaction.reply(toEphemeralV2(buildV2NoticePayload(denyReason, 'warning')));
+        await actionLogs.replyNotice(interaction, denyReason, 'warning');
         return true;
       }
       const count = player.shuffleQueue();
@@ -214,7 +213,7 @@ export async function handleQueueManagerInteraction(
     if (action === 'clear') {
       const denyReason = checkActionAllowed?.(interaction) ?? null;
       if (denyReason) {
-        await interaction.reply(toEphemeralV2(buildV2NoticePayload(denyReason, 'warning')));
+        await actionLogs.replyNotice(interaction, denyReason, 'warning');
         return true;
       }
       const count = player.clearQueue();

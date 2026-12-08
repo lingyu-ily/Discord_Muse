@@ -52,6 +52,8 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           controlPanelRemoveReactions: settings.controlPanelRemoveReactions,
           actionReplyMode: settings.actionReplyMode,
           actionReplyDeleteSec: settings.actionReplyDeleteSec,
+          ephemeralAutoDeleteEnabled: settings.ephemeralAutoDeleteEnabled,
+          ephemeralDeleteSec: settings.ephemeralDeleteSec,
           logChannelId: settings.logChannelId,
           logEnabled: settings.logEnabled,
           logSources: settings.logSources,
@@ -219,6 +221,34 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
               value={settings.actionReplyDeleteSec}
               onChange={(e) => update('actionReplyDeleteSec', Number(e.target.value))}
               className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3 cursor-pointer">
+            <span>
+              <span className="block text-sm font-medium text-white">私人通知自動刪除</span>
+              <span className="text-xs text-slate-400">限僅操作者可見的操作結果與提示。選單會保留到操作完成。</span>
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.ephemeralAutoDeleteEnabled}
+              onChange={(e) => update('ephemeralAutoDeleteEnabled', e.target.checked)}
+              className="h-5 w-5 accent-indigo-500"
+            />
+          </label>
+
+          <div>
+            <label htmlFor="ephemeral-delete-sec" className="block text-xs text-slate-400 mb-1.5">私人通知自動刪除秒數（2～300）</label>
+            <input
+              id="ephemeral-delete-sec"
+              type="number"
+              min={2}
+              max={300}
+              disabled={!settings.ephemeralAutoDeleteEnabled}
+              value={settings.ephemeralDeleteSec || ''}
+              onChange={(e) => update('ephemeralDeleteSec', Number(e.target.value))}
+              onBlur={() => update('ephemeralDeleteSec', Math.max(2, Math.min(300, Math.round(settings.ephemeralDeleteSec))))}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-50"
             />
           </div>
 
