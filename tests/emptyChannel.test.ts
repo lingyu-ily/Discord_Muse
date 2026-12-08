@@ -6,6 +6,26 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+test('an idle channel with auto-leave disabled reports both the last departure and first return', () => {
+  const counts: number[] = [];
+  const ctrl = new EmptyChannelController(
+    () => ({ timeoutSec: 0, autoResumeOnRejoin: false }),
+    {
+      isPlaying: () => false,
+      onPauseForEmpty: assert.fail,
+      onResumeOnRejoin: assert.fail,
+      onLeaveTimeout: assert.fail,
+      onStateChange: () => counts.push(ctrl.getHumanCount()),
+    },
+  );
+  ctrl.setConnected(true, 2);
+  counts.length = 0;
+  for (const count of [1, 0, 1, 2]) ctrl.updateHumanCount(count);
+  assert.deepEqual(counts, [0, 1]);
+  assert.equal(ctrl.getEmptyLeaveAt(), null);
+  ctrl.dispose();
+});
+
 test('EmptyChannelController pauses when empty, only starts leave timer when empty, and cancels on rejoin', async () => {
   let playing = true;
   let pauseCalls = 0;

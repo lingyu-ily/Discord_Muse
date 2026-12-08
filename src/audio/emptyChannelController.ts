@@ -41,6 +41,12 @@ export class EmptyChannelController {
     return this.emptyLeaveAt;
   }
 
+  beginConnection(humanCount: number): void {
+    // Keep the empty-pause flag for auto-resume once the new connection is ready.
+    this.connected = false;
+    this.updateHumanCount(humanCount);
+  }
+
   setConnected(connected: boolean, initialHumanCount = 0): void {
     this.connected = connected;
     if (!connected) {
@@ -54,6 +60,7 @@ export class EmptyChannelController {
   }
 
   updateHumanCount(humanCount: number): void {
+    const wasEmpty = this.humanCount === 0;
     const safeCount = Math.max(0, Math.floor(humanCount));
     this.humanCount = safeCount;
 
@@ -85,7 +92,7 @@ export class EmptyChannelController {
 
       if (wasPausedByEmpty && this.getSettings().autoResumeOnRejoin) {
         this.callbacks.onResumeOnRejoin();
-      } else if (hadTimer || wasPausedByEmpty) {
+      } else if (wasEmpty || hadTimer || wasPausedByEmpty) {
         this.callbacks.onStateChange();
       }
     }

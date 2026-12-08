@@ -139,7 +139,7 @@ export function renderPlayerPanel(
       createTextDisplay(`**📜 待播佇列 (${snap.queue.length} 首)**\n${queueContent}`),
     );
 
-  const joinRow = !snap.voiceChannelId
+  const joinRow = !snap.voiceChannelId || snap.humanCount === 0
     ? new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
           .setCustomId('player:join')

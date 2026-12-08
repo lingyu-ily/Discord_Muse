@@ -163,13 +163,14 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     assert.equal(idleCheck.customIds.size, 11, 'Disconnected control panel should expose join button plus 10 player buttons');
     assert.equal(idleCheck.customIds.has('player:join'), true, 'Disconnected control panel should include player:join button');
 
-    // 1b. Idle & connected control panel (hides join button)
+    // 1b. Connected idle panel exposes join only while there are no listeners.
+    const emptyConnected = {
+      ...player.getSnapshot(), voiceChannelId: 'vc1', voiceChannelName: 'Music', humanCount: 0,
+    };
+    const emptyPanel = renderPlayerPanel(emptyConnected, settings, { isControlChannel: true });
+    assert.ok(assertValidV2Payload(emptyPanel).customIds.has('player:join'));
     const connectedIdlePanel = renderPlayerPanel(
-      {
-        ...player.getSnapshot(),
-        voiceChannelId: 'vc1',
-        voiceChannelName: 'Music',
-      },
+      { ...emptyConnected, humanCount: 1 },
       settings,
       { isControlChannel: true },
     );
@@ -178,11 +179,12 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     assert.equal(connectedIdleCheck.customIds.has('player:join'), false, 'Connected idle control panel should hide player:join button');
     assert.ok(connectedIdleCheck.allText.includes('Music'));
 
-    // 2. Playing control panel WITH thumbnail -> uses Section + Thumbnail accessory
+    // 2. Paused in an empty channel with a thumbnail and active countdown
     const playingWithThumb = renderPlayerPanel(
       {
         ...player.getSnapshot(),
-        status: 'playing',
+        status: 'paused',
+        pausedByEmptyChannel: true,
         voiceChannelId: 'vc1',
         voiceChannelName: 'Music',
         currentTrack: makeTrack(0, 'https://i.ytimg.com/vi/vid0/hqdefault.jpg'),
@@ -196,13 +198,14 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     const thumbCheck = assertValidV2Payload(playingWithThumb);
     assert.equal(thumbCheck.hasSection, true, 'Playing panel with thumbnail should render a Section');
     assert.equal(thumbCheck.hasThumbnail, true, 'Playing panel with thumbnail should attach Thumbnail accessory');
-    assert.equal(thumbCheck.customIds.size, 10, 'Connected playing panel should expose 10 player buttons');
-    assert.equal(thumbCheck.customIds.has('player:join'), false, 'Connected playing panel should hide player:join button');
+    assert.equal(thumbCheck.customIds.size, 11);
+    assert.ok(thumbCheck.customIds.has('player:join'));
 
     // 3. Playing control panel WITHOUT thumbnail -> avoids accessory-less Section
     const playingNoThumb = renderPlayerPanel(
       {
         ...player.getSnapshot(),
+        humanCount: 1,
         status: 'playing',
         voiceChannelId: 'vc1',
         voiceChannelName: 'Music',

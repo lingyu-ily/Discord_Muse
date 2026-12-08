@@ -457,7 +457,9 @@ export class GuildPlayer extends EventEmitter {
     const oldChannelId = this.voiceChannelId;
     if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
       try {
-        this.connection.destroy();
+        // The next join moves the bot directly. A separate gateway leave would
+        // deliver a disconnect event while the replacement is connecting.
+        this.connection.destroy(false);
       } catch {
         // ignore
       }
@@ -480,6 +482,7 @@ export class GuildPlayer extends EventEmitter {
     this.connection = connection;
     this.voiceChannelId = target.channelId;
     this.voiceChannelName = target.channelName;
+    this.emptyController.beginConnection(target.humanCount);
 
     connection.on(VoiceConnectionStatus.Disconnected, async () => {
       try {
@@ -513,7 +516,8 @@ export class GuildPlayer extends EventEmitter {
     }
 
     connection.subscribe(this.audioPlayer);
-    this.emptyController.setConnected(true, target.humanCount);
+    const humanCount = this.emptyController.getHumanCount();
+    this.emptyController.setConnected(true, humanCount);
 
     if (oldChannelId && oldChannelId !== target.channelId) {
       this.emit('voiceChannelLeft', { guildId: this.guildId, channelId: oldChannelId });
@@ -523,7 +527,7 @@ export class GuildPlayer extends EventEmitter {
     // If queue has restored tracks or default playlist is enabled, auto-start if humans are present
     if (
       !this.currentTrack &&
-      target.humanCount > 0 &&
+      humanCount > 0 &&
       (this.queue.length > 0 || this.canAutoStartDefaultPlaylist())
     ) {
       void this.playNext();

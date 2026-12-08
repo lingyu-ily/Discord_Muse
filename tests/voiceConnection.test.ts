@@ -136,6 +136,29 @@ test('a recovered disconnect keeps the track, and a lasting disconnect requeues 
   assert.deepEqual(player.getQueue().map((item) => item.id), ['first', 'second']);
 });
 
+test('moving from an empty channel cancels its countdown before the new connection is ready', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const player = createPlayer(t, 'move-empty');
+  const old = startJoin(player, 'old');
+  markReady(old.connection);
+  await old.joined;
+  player.updateVoiceChannelMembers(0);
+  const deadline = player.getSnapshot().emptyLeaveAt;
+  assert.ok(deadline);
+  t.mock.timers.tick(deadline - Date.now() - 100);
+
+  const current = startJoin(player, 'new');
+  assert.equal(player.getSnapshot().emptyLeaveAt, null);
+  t.mock.timers.tick(101);
+  assert.equal(player.getVoiceChannelId(), 'new');
+  // Occupancy can change again before the new connection becomes ready.
+  player.updateVoiceChannelMembers(0);
+  markReady(current.connection);
+  await current.joined;
+  assert.equal(player.getSnapshot().humanCount, 0);
+  assert.ok(player.getSnapshot().emptyLeaveAt);
+});
+
 for (const outcome of ['timeout', 'ready'] as const) {
   test(`a superseded join cannot affect its replacement after ${outcome}`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });

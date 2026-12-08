@@ -738,6 +738,25 @@ export class DiscordBot {
 
   // ==================== Player Panel Buttons & Modal ====================
 
+  private resolvePanelJoinTarget(member: GuildMember, currentId: string | null):
+    | { channel: VoiceBasedChannel }
+    | { message: string; style: 'warning' | 'info' } {
+    const target = member.voice.channel;
+    if (currentId) {
+      const current = member.guild.channels.cache.get(currentId);
+      if (!current?.isVoiceBased() || currentId === target?.id || this.countHumansInChannel(current) > 0) {
+        return { message: `ℹ️ 機器人已在語音頻道：**${current?.name ?? currentId}**`, style: 'info' };
+      }
+    }
+    if (!target) {
+      return { message: '⚠️ 請先加入一個語音頻道再操作音樂播放。', style: 'warning' };
+    }
+    if (!target.joinable) {
+      return { message: `⚠️ 機器人沒有權限加入語音頻道：**${target.name}**（或頻道人數已滿）。`, style: 'warning' };
+    }
+    return { channel: target };
+  }
+
   private async handlePlayerButton(interaction: ButtonInteraction): Promise<void> {
     if (!interaction.guildId || !interaction.member) return;
     const guildId = interaction.guildId;
@@ -773,39 +792,10 @@ export class DiscordBot {
 
     if (action === 'join') {
       const player = this.players.getOrCreate(guildId);
-      if (player.getVoiceChannelId()) {
-        const currentName = player.getSnapshot().voiceChannelName;
+      const target = this.resolvePanelJoinTarget(member, player.getVoiceChannelId());
+      if ('message' in target) {
         this.panelManager.scheduleRefresh(guildId, 100);
-        await interaction.reply(
-          toEphemeralV2(
-            buildV2NoticePayload(
-              currentName ? `ℹ️ 機器人已在語音頻道：**${currentName}**` : 'ℹ️ 機器人已在語音頻道中。',
-              'info',
-            ),
-          ),
-        );
-        return;
-      }
-
-      const voiceChannel = member.voice.channel;
-      if (!voiceChannel) {
-        await interaction.reply(
-          toEphemeralV2(
-            buildV2NoticePayload('⚠️ 請先加入一個語音頻道再操作音樂播放。', 'warning'),
-          ),
-        );
-        return;
-      }
-
-      if (typeof voiceChannel.joinable === 'boolean' && !voiceChannel.joinable) {
-        await interaction.reply(
-          toEphemeralV2(
-            buildV2NoticePayload(
-              `⚠️ 機器人沒有權限加入語音頻道：**${voiceChannel.name}**（或頻道人數已滿）。`,
-              'warning',
-            ),
-          ),
-        );
+        await interaction.reply(toEphemeralV2(buildV2NoticePayload(target.message, target.style)));
         return;
       }
 
@@ -814,17 +804,14 @@ export class DiscordBot {
         settings.actionReplyMode === 'ephemeral' || settings.actionReplyMode === 'silent';
       await interaction.deferReply(deferEphemeral ? { flags: MessageFlags.Ephemeral } : undefined);
 
-      if (player.getVoiceChannelId()) {
-        const currentName = player.getSnapshot().voiceChannelName;
-        await this.actionLogs.replyFeedback(
-          interaction,
-          guildId,
-          currentName ? `ℹ️ 機器人已在語音頻道：**${currentName}**` : 'ℹ️ 機器人已在語音頻道中。',
-          { forceEphemeral: true },
-        );
+      const latestTarget = this.resolvePanelJoinTarget(member, player.getVoiceChannelId());
+      if ('message' in latestTarget) {
+        this.panelManager.scheduleRefresh(guildId, 100);
+        await interaction.editReply(buildV2NoticePayload(latestTarget.message, latestTarget.style));
         return;
       }
 
+      const voiceChannel = latestTarget.channel;
       await player.join({
         channelId: voiceChannel.id,
         channelName: voiceChannel.name,
