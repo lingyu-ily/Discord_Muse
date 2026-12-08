@@ -9,7 +9,13 @@ import type {
   TextBasedChannel,
 } from 'discord.js';
 import type { AppDatabase } from '../db/repositories.js';
-import { buildV2NoticePayload, toEphemeralV2, type V2NoticeTone } from '../discord/v2Components.js';
+import {
+  buildV2NoticePayload,
+  createTextDisplay,
+  toEphemeralV2,
+  type V2MessagePayload,
+  type V2NoticeTone,
+} from '../discord/v2Components.js';
 import { buildActionLogPayload } from '../discord/views.js';
 import type { ActionLogEntry, ActionReplyMode, ActionSource } from '../types/music.js';
 
@@ -77,14 +83,22 @@ export class ActionLogService extends EventEmitter {
     target: string,
     ephemeral: boolean,
     publicAutoDelete: boolean,
+    notice: V2MessagePayload,
   ): void {
     if (!interaction.guildId || (!ephemeral && !publicAutoDelete)) return;
     const settings = this.db.getGuildSettings(interaction.guildId);
     if (ephemeral && !settings.ephemeralAutoDeleteEnabled) return;
     const seconds = ephemeral ? settings.ephemeralDeleteSec : settings.actionReplyDeleteSec;
+    const deleteAtMs = Date.now() + seconds * 1000;
     setTimeout(() => {
       void interaction.webhook.deleteMessage(target).catch(() => undefined);
-    }, seconds * 1000).unref?.();
+    }, deleteAtMs - Date.now()).unref?.();
+
+    if (ephemeral) {
+      const timestamp = Math.floor(deleteAtMs / 1000);
+      notice.components[0].addTextDisplayComponents(createTextDisplay(`-# 自動刪除：<t:${timestamp}:R>`));
+      void interaction.webhook.editMessage(target, notice).catch(() => undefined);
+    }
   }
 
   async replyNotice(
@@ -97,16 +111,20 @@ export class ActionLogService extends EventEmitter {
     const payload = mode === 'ephemeral' ? toEphemeralV2(notice) : notice;
     const publicAutoDelete = mode === 'channel_autodelete';
 
+    let target = '@original';
+    let ephemeral: boolean;
     if (interaction.replied) {
       const sent = await interaction.followUp(payload);
-      this.scheduleNoticeDeletion(interaction, sent.id, sent.flags.has(MessageFlags.Ephemeral), publicAutoDelete);
+      target = sent.id;
+      ephemeral = sent.flags.has(MessageFlags.Ephemeral);
     } else if (interaction.deferred) {
       const sent = await interaction.editReply(notice);
-      this.scheduleNoticeDeletion(interaction, '@original', sent.flags.has(MessageFlags.Ephemeral), publicAutoDelete);
+      ephemeral = sent.flags.has(MessageFlags.Ephemeral);
     } else {
       await interaction.reply(payload);
-      this.scheduleNoticeDeletion(interaction, '@original', interaction.ephemeral === true, publicAutoDelete);
+      ephemeral = interaction.ephemeral === true;
     }
+    this.scheduleNoticeDeletion(interaction, target, ephemeral, publicAutoDelete, notice);
   }
 
   async updateNotice(
@@ -114,8 +132,10 @@ export class ActionLogService extends EventEmitter {
     message: string,
     tone: V2NoticeTone,
   ): Promise<void> {
-    await interaction.update(buildV2NoticePayload(message, tone));
-    this.scheduleNoticeDeletion(interaction, '@original', interaction.message.flags.has(MessageFlags.Ephemeral), false);
+    const notice = buildV2NoticePayload(message, tone);
+    await interaction.update(notice);
+    const ephemeral = interaction.message.flags.has(MessageFlags.Ephemeral);
+    this.scheduleNoticeDeletion(interaction, '@original', ephemeral, false, notice);
   }
 
   /**

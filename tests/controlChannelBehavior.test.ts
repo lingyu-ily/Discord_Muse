@@ -15,6 +15,7 @@ import { DiscordBot } from '../src/discord/bot.js';
 import { handlePlaylistPickerInteraction, PlaylistPickerStore } from '../src/discord/interactions/playlistPicker.js';
 import { ControlPanelManager } from '../src/discord/panelManager.js';
 import { PresenceManager } from '../src/discord/presenceManager.js';
+import { V2_COLORS, type V2MessagePayload } from '../src/discord/v2Components.js';
 import { ActionLogService } from '../src/services/actionLogService.js';
 import type { PlaylistInspection, Track } from '../src/types/music.js';
 
@@ -227,13 +228,20 @@ test('SQLite migration adds control_panel_remove_reactions with default true on 
 });
 
 test('Notice timers start on delivery and target the actual private reply', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_500 });
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
   const service = new ActionLogService(db);
   const guildId = 'notice-guild';
   const deleted: string[] = [];
+  const edits: Array<{ target: string; content: string[]; color?: number }> = [];
   const webhook = {
+    editMessage: async (target: string, payload: V2MessagePayload) => {
+      const container = payload.components[0].toJSON();
+      const content = container.components.map((component) => 'content' in component ? component.content : '');
+      edits.push({ target, content, color: container.accent_color ?? undefined });
+      if (content[0] === 'edited') throw new Error('Footer edit failed');
+    },
     deleteMessage: async (target: string) => {
       deleted.push(target);
       throw new Error('Message already dismissed');
@@ -249,7 +257,7 @@ test('Notice timers start on delivery and target the actual private reply', asyn
     ephemeralAutoDeleteEnabled: true, ephemeralDeleteSec: 3, actionReplyDeleteSec: 8,
   });
   await assert.rejects(service.replyNotice({ ...first, reply: async () => { throw Error('send failed'); } }, 'failed'));
-  await service.replyNotice(first, 'first');
+  await service.replyNotice(first, 'first', 'warning');
   const deferred = { ...first, deferred: true, editReply: async () => message(true) };
   // Defer locked the visibility to private even though the guild requests public feedback.
   await service.replyNotice(deferred, 'edited', undefined, 'channel_autodelete');
@@ -262,10 +270,17 @@ test('Notice timers start on delivery and target the actual private reply', asyn
   const pending = service.replyNotice({ ...deferred, replied: true, followUp }, 'followup');
   t.mock.timers.tick(2999);
   assert.deepEqual(deleted, []);
+  assert.deepEqual(edits, [
+    { target: '@original', content: ['first', '-# 自動刪除：<t:1800000003:R>'], color: V2_COLORS.warning },
+    { target: '@original', content: ['edited', '-# 自動刪除：<t:1800000003:R>'], color: V2_COLORS.primary },
+  ]);
   t.mock.timers.tick(1);
   assert.deepEqual(deleted, ['@original', '@original']);
   deliver();
   await pending;
+  assert.deepEqual(edits.at(-1), {
+    target: 'followup-id', content: ['followup', '-# 自動刪除：<t:1800000006:R>'], color: V2_COLORS.primary,
+  });
   db.updateGuildSettings(guildId, { ephemeralAutoDeleteEnabled: false });
   t.mock.timers.tick(2999);
   assert.equal(deleted.length, 2);
@@ -273,6 +288,7 @@ test('Notice timers start on delivery and target the actual private reply', asyn
   assert.deepEqual(deleted.slice(2), ['followup-id']);
   t.mock.timers.tick(2000);
   assert.deepEqual(deleted.slice(2), ['followup-id', '@original']);
+  assert.equal(edits.length, 3);
 });
 
 test('Slash settings and picker navigation keep views open until a private result is delivered', async (t) => {
@@ -281,7 +297,11 @@ test('Slash settings and picker navigation keep views open until a private resul
   t.after(cleanup);
   const guildId = 'g-menu';
   const deleted: string[] = [];
+  const edits: Array<{ target: string; payload: string }> = [];
   const webhookFor = (name: string) => ({
+    editMessage: async (id: string, payload: V2MessagePayload) => {
+      edits.push({ target: `${name}/${id}`, payload: JSON.stringify(payload.components) });
+    },
     deleteMessage: async (id: string) => { deleted.push(`${name}/${id}`); },
   });
   const replies: string[] = [];
@@ -299,6 +319,7 @@ test('Slash settings and picker navigation keep views open until a private resul
   assert.equal(db.getGuildSettings(guildId).ephemeralDeleteSec, 2);
   await (bot as any).handleInteraction(settingsCommand('view'));
   assert.ok(replies.at(-1)?.includes('私人通知自動刪除：開啟（2 秒）'));
+  assert.ok(replies.every((reply) => !reply.includes('-# 自動刪除：')));
 
   const store = new PlaylistPickerStore();
   const session = store.create({
@@ -308,17 +329,23 @@ test('Slash settings and picker navigation keep views open until a private resul
   const service = new ActionLogService(db);
   const button = (action: string) => ({
     guildId, user: { id: 'alice' }, customId: `plpick:${action}:${session.id}:0`,
-    isButton: () => true, update: async () => {}, webhook: webhookFor(action),
+    isButton: () => true, webhook: webhookFor(action),
+    update: async (payload: V2MessagePayload) => {
+      assert.doesNotMatch(JSON.stringify(payload.components), /-# 自動刪除：/);
+    },
     message: { flags: { has: (flag: MessageFlags) => flag === MessageFlags.Ephemeral } },
   });
   await handlePlaylistPickerInteraction(button('page') as any, store, service, async () => {});
   t.mock.timers.tick(2000);
   assert.deepEqual(deleted, ['channels/@original']);
+  assert.deepEqual(edits.map((edit) => edit.target), ['channels/@original']);
   await handlePlaylistPickerInteraction(button('cancel') as any, store, service, async () => {});
   t.mock.timers.tick(1999);
   assert.equal(deleted.length, 1);
   t.mock.timers.tick(1);
   assert.deepEqual(deleted, ['channels/@original', 'cancel/@original']);
+  assert.deepEqual(edits.map((edit) => edit.target), ['channels/@original', 'cancel/@original']);
+  for (const edit of edits) assert.match(edit.payload, /-# 自動刪除：<t:\d+:R>/);
 });
 
 test('Control channel direct link stays visible and deletes together with notice', async (t) => {
