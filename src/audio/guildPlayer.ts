@@ -470,6 +470,12 @@ export class GuildPlayer extends EventEmitter {
       selfDeaf: true,
       selfMute: false,
     });
+    connection.on('error', (err) => {
+      console.error(
+        `[VoiceConnection guild=${this.guildId} channel=${target.channelId} state=${connection.state.status}]`,
+        err.message,
+      );
+    });
 
     this.connection = connection;
     this.voiceChannelId = target.channelId;
@@ -497,8 +503,13 @@ export class GuildPlayer extends EventEmitter {
     try {
       await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
     } catch (err) {
-      this.disconnect(false);
+      if (this.connection === connection) {
+        this.disconnect(false);
+      }
       throw new Error(`無法連線至語音頻道：${(err as Error).message}`);
+    }
+    if (this.connection !== connection) {
+      throw new Error('加入語音頻道的請求已取消');
     }
 
     connection.subscribe(this.audioPlayer);
