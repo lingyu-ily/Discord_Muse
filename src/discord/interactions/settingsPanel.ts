@@ -95,7 +95,7 @@ export function buildEphemeralSettingsPayload(
   const headerLines = [
     '### ⚙️ 播放快速設定',
     notice ? `> ${notice}` : null,
-    '點擊下方按鈕即可即時切換常用播放設定（權限跟隨播放控制設定）。',
+    '點擊下方按鈕即可切換常用播放設定',
   ]
     .filter(Boolean)
     .join('\n');
