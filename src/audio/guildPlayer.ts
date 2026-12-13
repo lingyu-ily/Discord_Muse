@@ -215,7 +215,7 @@ export class GuildPlayer extends EventEmitter {
     this.audioPlayer.on('error', (err) => {
       console.error(`[GuildPlayer ${this.guildId}] AudioPlayer 錯誤:`, err.message);
       const hadActiveDeck = this.activeDeckId !== null;
-      if (hadActiveDeck && this.currentTrack?.isDefaultPlaylist) {
+      if (hadActiveDeck && this.currentTrack?.defaultPlaylistId === this.db.activeDefaultPlaylistId(this.guildId)) {
         this.consecutiveDefaultErrors++;
       }
       this.destroyMixerSession();
@@ -262,7 +262,7 @@ export class GuildPlayer extends EventEmitter {
       return { ...t, cacheState: st.state, cacheProgress: st.progress };
     };
 
-    const defaultPlaylistCount = this.db.countDefaultPlaylistTracks(this.guildId);
+    const activePlaylist = this.db.getDefaultPlaylist(this.guildId);
 
     return {
       guildId: this.guildId,
@@ -284,7 +284,9 @@ export class GuildPlayer extends EventEmitter {
       playingDefaultPlaylist: Boolean(this.currentTrack?.isDefaultPlaylist),
       defaultPlaylistEnabled: settings.defaultPlaylistEnabled,
       defaultPlaylistMode: settings.defaultPlaylistMode,
-      defaultPlaylistCount,
+      activeDefaultPlaylistId: activePlaylist.id,
+      activeDefaultPlaylistName: activePlaylist.name,
+      defaultPlaylistCount: activePlaylist.trackCount,
       defaultPlaylistSuppressed: this.defaultPlaylistSuppressed,
       pauseFadeEnabled: settings.pauseFadeEnabled,
       pauseFadeSec: settings.pauseFadeSec,
@@ -305,8 +307,14 @@ export class GuildPlayer extends EventEmitter {
     return !this.defaultPlaylistSuppressed && this.hasEnabledDefaultPlaylist();
   }
 
+  private shouldRepeatTrack(track: Track): boolean {
+    // Keep loop mode, but let a track from the previous playlist finish just once.
+    return this.loopMode === 'track' &&
+      (!track.isDefaultPlaylist || track.defaultPlaylistId === this.db.activeDefaultPlaylistId(this.guildId));
+  }
+
   private hasNextTrack(): boolean {
-    if (this.loopMode === 'track' && this.currentTrack) return true;
+    if (this.currentTrack && this.shouldRepeatTrack(this.currentTrack)) return true;
     if (this.queue.length > 0) return true;
     if (this.loopMode === 'queue' && this.currentTrack && !this.currentTrack.isDefaultPlaylist) {
       return true;
@@ -700,7 +708,7 @@ export class GuildPlayer extends EventEmitter {
     track: Track;
     source: 'loop_track' | 'queue' | 'loop_queue_self' | 'default_playlist';
   } | null {
-    if (this.loopMode === 'track') {
+    if (this.shouldRepeatTrack(finished)) {
       return { track: { ...finished }, source: 'loop_track' };
     }
     if (this.queue.length > 0) {
@@ -945,7 +953,7 @@ export class GuildPlayer extends EventEmitter {
     errorMessage: string,
   ): Promise<void> {
     console.error(`[GuildPlayer ${this.guildId}] 無法播放 ${track.title}:`, errorMessage);
-    if (track.isDefaultPlaylist) {
+    if (track.defaultPlaylistId === this.db.activeDefaultPlaylistId(this.guildId)) {
       this.consecutiveDefaultErrors++;
     }
     this.emit('trackError', { guildId: this.guildId, track, error: errorMessage });
@@ -1014,6 +1022,7 @@ export class GuildPlayer extends EventEmitter {
       if (
         !latestCandidate ||
         latestCandidate.source !== candidate.source ||
+        latestCandidate.track.defaultPlaylistId !== candidate.track.defaultPlaylistId ||
         latestCandidate.track.trackKey !== candidate.track.trackKey
       ) {
         return;
@@ -1084,7 +1093,7 @@ export class GuildPlayer extends EventEmitter {
       return;
     }
 
-    if (this.loopMode === 'track') {
+    if (this.shouldRepeatTrack(finished)) {
       const effectiveFadeIn = fadeOptions.fadeInSec
         ? this.getEffectiveTrackFadeSec(fadeOptions.fadeInSec, finished.durationSec)
         : 0;
@@ -1509,7 +1518,24 @@ export class GuildPlayer extends EventEmitter {
     this.emitState();
   }
 
-  onDefaultPlaylistChanged(): void {
+  listDefaultPlaylists() {
+    return this.db.listDefaultPlaylists(this.guildId);
+  }
+
+  notifyPlaylistRenamed(): void {
+    this.emitState();
+  }
+
+  selectDefaultPlaylist(playlistId: string): boolean {
+    if (!this.db.setActiveDefaultPlaylist(this.guildId, playlistId)) return false;
+    this.defaultSelector.reset();
+    this.pendingNextDefaultKey = null;
+    this.onDefaultPlaylistChanged();
+    return true;
+  }
+
+  onDefaultPlaylistChanged(playlistId?: string): void {
+    if (playlistId && playlistId !== this.db.activeDefaultPlaylistId(this.guildId)) return;
     this.consecutiveDefaultErrors = 0;
     if (
       this.connection &&

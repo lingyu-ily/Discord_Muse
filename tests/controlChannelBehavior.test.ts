@@ -559,7 +559,8 @@ test('Control channel playlist picker deletes source link together on confirm, c
   }
 });
 
-test('Control panel reaction removal respects guild setting, partials, and panel refresh sweep', async () => {
+test('Control panel reaction removal respects guild setting, partials, and panel refresh sweep', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const harness = createTestHarness();
   const { db, panelManager, bot, cleanup } = harness;
 
@@ -637,6 +638,12 @@ test('Control panel reaction removal respects guild setting, partials, and panel
     db.updateGuildSettings(guildId, { controlPanelRemoveReactions: true });
     await panelManager.refreshControlPanel(guildId);
     assert.equal(removeAllCalls, 1, 'Should sweep leftover reactions when setting is enabled');
+
+    const refresh = t.mock.method(panelManager, 'refreshControlPanel', async () => {});
+    panelManager.scheduleRefresh(guildId);
+    await bot.stop();
+    t.mock.timers.tick(500);
+    assert.equal(refresh.mock.callCount(), 0, 'Shutdown must cancel pending panel refreshes');
   } finally {
     cleanup();
   }
@@ -1032,6 +1039,45 @@ test('Per-guild requireSameVoiceChannel enforces same voice channel across butto
     await (bot as any).handleInteraction(defaultPlayOtherVc.interaction);
     assert.equal(startDefaultCalls, 0);
     assert.ok(extractPayloadText(defaultPlayOtherVc.replies[0]).includes('<#vc-1>'));
+
+    const originalPlaylistId = db.activeDefaultPlaylistId(guildId);
+    const nextPlaylist = db.createDefaultPlaylist(guildId, '測試歌單');
+    const otherVcSelection = makeSelect('qmgr:playlist:0', [nextPlaylist.id], 'vc-2');
+    await (bot as any).handleInteraction(otherVcSelection.interaction);
+    assert.ok(extractPayloadText(otherVcSelection.replies[0]).includes('<#vc-1>'));
+    db.updateGuildSettings(guildId, { djRoleId: 'dj' });
+    const nonDj = makeSelect('qmgr:playlist:0', [nextPlaylist.id], 'vc-1');
+    nonDj.interaction.member.permissions.has = () => false;
+    await (bot as any).handleInteraction(nonDj.interaction);
+    assert.ok(extractPayloadText(nonDj.replies[0]).includes('DJ'));
+    assert.equal(db.activeDefaultPlaylistId(guildId), originalPlaylistId);
+    db.updateGuildSettings(guildId, { djRoleId: null });
+    const sameVcSelection = makeSelect('qmgr:playlist:0', [nextPlaylist.id], 'vc-1');
+    await (bot as any).handleInteraction(sameVcSelection.interaction);
+    assert.ok(extractPayloadText(sameVcSelection.updates[0]).includes('測試歌單'));
+    assert.equal(player.getSnapshot().activeDefaultPlaylistId, nextPlaylist.id);
+    const stale = makeSelect('qmgr:playlist:0', ['missing'], 'vc-1');
+    await (bot as any).handleInteraction(stale.interaction);
+    assert.ok(extractPayloadText(stale.updates[0]).includes('找不到'));
+    assert.equal(db.activeDefaultPlaylistId(guildId), nextPlaylist.id);
+
+    // A switch during Discord playlist import must not redirect the pending selection.
+    const pendingImport = makeSlash('default-playlist', 'vc-1', {
+      subcommand: 'add', strings: { query: makeFakePlaylist().url },
+    });
+    await (bot as any).handleInteraction(pendingImport.interaction);
+    const picker = pendingImport.edits[0].components[0].toJSON();
+    const allButton = picker.components.flatMap((c: any) => c.components ?? [])
+      .find((item: any) => item.custom_id?.startsWith('plpick:all:'));
+    assert.ok(allButton);
+    player.selectDefaultPlaylist(originalPlaylistId);
+    const confirmImport = makeButton(allButton.custom_id, 'vc-1');
+    confirmImport.interaction.message = { flags: { has: (flag: MessageFlags) => flag === MessageFlags.Ephemeral } };
+    await (bot as any).handleInteraction(confirmImport.interaction);
+    assert.equal(confirmImport.replies.length, 0);
+    assert.ok(extractPayloadText(confirmImport.updates[0]).includes('測試歌單'));
+    assert.equal(db.countDefaultPlaylistTracks(guildId), 0);
+    assert.equal(db.countDefaultPlaylistTracks(guildId, nextPlaylist.id), 2);
 
     const qmgrRemoveOtherVc = makeSelect('qmgr:remove:0', ['track-1'], 'vc-2');
     await (bot as any).handleInteraction(qmgrRemoveOtherVc.interaction);

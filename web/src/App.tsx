@@ -344,6 +344,7 @@ export function App() {
           />
         ) : tab === 'default-playlist' ? (
           <DefaultPlaylistPage
+            key={activeGuild.id}
             guild={activeGuild}
             playerState={playerState}
             onStateChange={setPlayerState}

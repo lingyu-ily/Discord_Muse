@@ -20,6 +20,7 @@ export function defaultPlaylistTrackToTrack(item: DefaultPlaylistTrack): Track {
     cacheState: item.cacheState ?? 'idle',
     cacheProgress: item.cacheProgress ?? 0,
     isDefaultPlaylist: true,
+    defaultPlaylistId: item.playlistId,
   };
 }
 

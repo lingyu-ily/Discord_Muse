@@ -239,6 +239,45 @@ test('Web API enforces auth and supports settings, normalization, RPC, and logs'
     assert.equal(addDefBody.addedCount, 2);
     assert.equal(addDefBody.tracks.length, 2);
 
+    const playlistApi = `${baseUrl}/api/guilds/guild-1/default-playlist`;
+    const playlistHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer test-bearer-token-123456',
+    };
+    const postPlaylist = (path: string, body: object) => fetch(playlistApi + path, {
+      method: 'POST', headers: playlistHeaders, body: JSON.stringify(body),
+    });
+    const created = await postPlaylist('/manage', { action: 'create', name: 'B' });
+    assert.equal(created.status, 200);
+    const { playlistId, playlists, state } = await created.json();
+    assert.equal(playlists.length, 2);
+    assert.notEqual(playlistId, state.activeDefaultPlaylistId);
+    const scoped = '?playlistId=' + playlistId;
+    const addOther = await postPlaylist('/tracks' + scoped, {
+      tracks: [{ trackKey: 'yt_api_1', title: 'B1', author: 'Author', url: 'https://example.com/b1', durationSec: 120 },
+        { trackKey: 'yt_api_2', title: 'B2', author: 'Author', url: 'https://example.com/b2', durationSec: 120 }],
+    });
+    assert.equal((await addOther.json()).addedCount, 2);
+    const movedOther = await postPlaylist('/move' + scoped, { from: 0, to: 1 });
+    assert.equal((await movedOther.json()).tracks[0].title, 'B2');
+    const removedOther = await postPlaylist('/remove' + scoped, { indices: [0] });
+    assert.equal((await removedOther.json()).tracks[0].title, 'B1');
+    const renamed = await postPlaylist('/manage', { action: 'rename', playlistId, name: '新歌單' });
+    assert.equal((await renamed.json()).playlists[1].name, '新歌單');
+    assert.equal((await postPlaylist('/play' + scoped, {})).status, 409);
+    const activated = await postPlaylist('/manage', { action: 'activate', playlistId });
+    assert.equal((await activated.json()).state.activeDefaultPlaylistName, '新歌單');
+    const legacyRead = await fetch(playlistApi, { headers: playlistHeaders });
+    assert.equal((await legacyRead.json()).tracks[0].title, 'B1');
+    assert.equal((await postPlaylist('/manage', { action: 'delete', playlistId })).status, 400);
+    const foreignId = db.activeDefaultPlaylistId('guild-2');
+    assert.equal((await postPlaylist('/clear?playlistId=' + foreignId, {})).status, 404);
+    assert.equal((await postPlaylist('/manage', { action: 'activate', playlistId: foreignId })).status, 400);
+    await postPlaylist('/manage', { action: 'activate', playlistId: state.activeDefaultPlaylistId });
+    assert.equal((await (await postPlaylist('/clear' + scoped, {})).json()).removedCount, 1);
+    assert.equal((await postPlaylist('/manage', { action: 'delete', playlistId })).status, 200);
+    assert.equal((await postPlaylist('/clear' + scoped, {})).status, 404);
+
     const moveDef = await fetch(`${baseUrl}/api/guilds/guild-1/default-playlist/move`, {
       method: 'POST',
       headers: {

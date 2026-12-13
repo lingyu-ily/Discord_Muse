@@ -21,9 +21,17 @@ export interface Track {
   cacheState: CacheState;
   cacheProgress: number;
   isDefaultPlaylist?: boolean;
+  defaultPlaylistId?: string;
+}
+
+export interface DefaultPlaylistSummary {
+  id: string;
+  name: string;
+  trackCount: number;
 }
 
 export interface DefaultPlaylistTrack {
+  playlistId: string;
   id: string;
   guildId: string;
   position: number;
@@ -97,6 +105,8 @@ export interface GuildPlayerSnapshot {
   playingDefaultPlaylist: boolean;
   defaultPlaylistEnabled: boolean;
   defaultPlaylistMode: DefaultPlaylistMode;
+  activeDefaultPlaylistId: string;
+  activeDefaultPlaylistName: string;
   defaultPlaylistCount: number;
   defaultPlaylistSuppressed: boolean;
   pauseFadeEnabled: boolean;

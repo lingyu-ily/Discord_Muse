@@ -268,13 +268,32 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
       expectEphemeral: true,
     });
 
+    const emptyManager = assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId));
+    assert.ok(emptyManager.customIds.has('qmgr:playlist:0'));
+    assert.ok(!emptyManager.customIds.has('qmgr:remove:0'));
+    const extraLists = Array.from({ length: 25 }, (_, i) => db.createDefaultPlaylist(guildId, '清單' + i));
+    const first = buildEphemeralQueueManagerPayload(players, guildId);
+    const firstMenu = (first.components[0].toJSON() as any).components
+      .find((c: any) => c.components?.[0]?.custom_id === 'qmgr:playlist:0:0').components[0];
+    assert.equal(firstMenu.options.length, 25);
+    assert.equal(firstMenu.options[0].default, true);
+    assert.equal(firstMenu.max_values, 1);
+    assert.ok(assertValidV2Payload(first).customIds.has('qmgr:playlistNext:0:1'));
+    player.selectDefaultPlaylist(extraLists[24].id);
+    const last = assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId));
+    assert.ok(last.customIds.has('qmgr:playlist:0:1'));
+    assert.ok(last.allText.includes('清單24'));
+
     player.enqueue([makeTrack(1), makeTrack(2), makeTrack(3)]);
     assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 0, '✅ 已移除 1 首'));
 
     player.enqueue(Array.from({ length: 57 }, (_, i) => makeTrack(i + 4)));
     assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 0));
     assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 1));
-    assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 2));
+    const separate = assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 2));
+    assert.ok(separate.customIds.has('qmgr:remove:2:1'));
+    assert.ok(separate.customIds.has('qmgr:playlistPrev:2:0'));
+    assert.ok(separate.customIds.has('qmgr:prev:1:1'));
 
     // 5. Playlist picker (with & without headerNotice / thumbnail, multi-page)
     const store = new PlaylistPickerStore();

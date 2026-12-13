@@ -7,6 +7,7 @@ import type {
   ActionSource,
   CacheEntry,
   DefaultPlaylistMode,
+  DefaultPlaylistSummary,
   DefaultPlaylistTrack,
   GlobalSettings,
   GuildSettings,
@@ -516,10 +517,81 @@ export class AppDatabase {
 
   // ==================== Default Playlist Tracks ====================
 
+  activeDefaultPlaylistId(guildId: string): string {
+    const query = this.db.prepare('SELECT active_default_playlist_id AS id FROM guild_settings WHERE guild_id = ?');
+    let row = query.get(guildId);
+    if (!row) {
+      this.getGuildSettings(guildId);
+      row = query.get(guildId);
+    }
+    if (!row?.id) throw new Error('找不到使用中的預設歌單。');
+    return String(row.id);
+  }
+
+  listDefaultPlaylists(guildId: string): DefaultPlaylistSummary[] {
+    this.activeDefaultPlaylistId(guildId);
+    return this.db.prepare(`
+      SELECT p.id, p.name, COUNT(t.id) AS trackCount FROM guild_default_playlists p
+      LEFT JOIN guild_default_playlist_tracks t ON t.guild_id = p.guild_id AND t.playlist_id = p.id
+      WHERE p.guild_id = ? GROUP BY p.rowid ORDER BY p.rowid
+    `).all(guildId) as unknown as DefaultPlaylistSummary[];
+  }
+
+  getDefaultPlaylist(guildId: string, id = this.activeDefaultPlaylistId(guildId)): DefaultPlaylistSummary {
+    const row = this.db.prepare(`
+      SELECT p.id, p.name, (SELECT COUNT(*) FROM guild_default_playlist_tracks
+        WHERE guild_id = p.guild_id AND playlist_id = p.id) AS trackCount
+      FROM guild_default_playlists p WHERE p.guild_id = ? AND p.id = ?
+    `).get(guildId, id);
+    if (!row) throw new Error('找不到此預設歌單，請重新整理。');
+    return { id: String(row.id), name: String(row.name), trackCount: Number(row.trackCount) };
+  }
+
+  private validatePlaylistName(guildId: string, name: string, id = ''): string {
+    const trimmed = name.trim();
+    if (!trimmed || trimmed.length > 80 || /[\r\n]/.test(trimmed)) {
+      throw new Error('歌單名稱須為 1 至 80 個字元，且不能換行。');
+    }
+    if (this.db.prepare('SELECT 1 FROM guild_default_playlists WHERE guild_id = ? AND name = ? AND id <> ?')
+      .get(guildId, trimmed, id)) throw new Error('已有同名的預設歌單。');
+    return trimmed;
+  }
+
+  createDefaultPlaylist(guildId: string, name: string): DefaultPlaylistSummary {
+    this.activeDefaultPlaylistId(guildId);
+    const id = crypto.randomUUID();
+    this.db.prepare('INSERT INTO guild_default_playlists (id, guild_id, name) VALUES (?, ?, ?)')
+      .run(id, guildId, this.validatePlaylistName(guildId, name));
+    return this.getDefaultPlaylist(guildId, id);
+  }
+
+  renameDefaultPlaylist(guildId: string, id: string, name: string): DefaultPlaylistSummary {
+    this.db.prepare('UPDATE guild_default_playlists SET name = ? WHERE guild_id = ? AND id = ?')
+      .run(this.validatePlaylistName(guildId, name, id), guildId, id);
+    return this.getDefaultPlaylist(guildId, id);
+  }
+
+  deleteDefaultPlaylist(guildId: string, id: string): void {
+    if (id === this.activeDefaultPlaylistId(guildId)) throw new Error('請先切換至其他歌單，再刪除這份歌單。');
+    const result = this.db.prepare('DELETE FROM guild_default_playlists WHERE guild_id = ? AND id = ?')
+      .run(guildId, id);
+    if (!result.changes) throw new Error('找不到此預設歌單，請重新整理。');
+  }
+
+  setActiveDefaultPlaylist(guildId: string, id: string): boolean {
+    this.getDefaultPlaylist(guildId, id);
+    const result = this.db.prepare(`
+      UPDATE guild_settings SET active_default_playlist_id = ?
+      WHERE guild_id = ? AND active_default_playlist_id <> ?
+    `).run(id, guildId, id);
+    return Boolean(result.changes);
+  }
+
   private mapDefaultPlaylistRow(row: Record<string, unknown>): DefaultPlaylistTrack {
     return {
       id: String(row.id),
       guildId: String(row.guild_id),
+      playlistId: String(row.playlist_id),
       position: Number(row.position ?? 0),
       trackKey: String(row.track_key),
       title: String(row.title),
@@ -534,10 +606,10 @@ export class AppDatabase {
     };
   }
 
-  private reindexDefaultPlaylistPositions(guildId: string): void {
+  private reindexDefaultPlaylistPositions(guildId: string, playlistId: string): void {
     const rows = this.db
-      .prepare('SELECT id FROM guild_default_playlist_tracks WHERE guild_id = ? ORDER BY position ASC, added_at ASC')
-      .all(guildId) as Array<{ id: string }>;
+      .prepare('SELECT id FROM guild_default_playlist_tracks WHERE guild_id = ? AND playlist_id = ? ORDER BY position ASC, added_at ASC')
+      .all(guildId, playlistId) as Array<{ id: string }>;
     const updateStmt = this.db.prepare(
       'UPDATE guild_default_playlist_tracks SET position = ? WHERE id = ? AND guild_id = ?',
     );
@@ -546,32 +618,30 @@ export class AppDatabase {
     });
   }
 
-  listDefaultPlaylistTracks(guildId: string): DefaultPlaylistTrack[] {
+  listDefaultPlaylistTracks(guildId: string, playlistId = this.activeDefaultPlaylistId(guildId)): DefaultPlaylistTrack[] {
     const rows = this.db
       .prepare(
-        'SELECT * FROM guild_default_playlist_tracks WHERE guild_id = ? ORDER BY position ASC, added_at ASC',
+        'SELECT * FROM guild_default_playlist_tracks WHERE guild_id = ? AND playlist_id = ? ORDER BY position ASC, added_at ASC',
       )
-      .all(guildId) as Record<string, unknown>[];
+      .all(guildId, playlistId) as Record<string, unknown>[];
     return rows.map((r) => this.mapDefaultPlaylistRow(r));
   }
 
-  countDefaultPlaylistTracks(guildId: string): number {
-    const row = this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM guild_default_playlist_tracks WHERE guild_id = ?')
-      .get(guildId) as Record<string, unknown>;
-    return Number(row?.cnt ?? 0);
+  countDefaultPlaylistTracks(guildId: string, playlistId?: string): number {
+    return this.getDefaultPlaylist(guildId, playlistId).trackCount;
   }
 
   addDefaultPlaylistTracks(
     guildId: string,
     items: NewDefaultPlaylistTrackInput[],
-    maxItems = 500,
+    playlistId = this.activeDefaultPlaylistId(guildId),
   ): {
     added: DefaultPlaylistTrack[];
     skippedDuplicates: number;
     rejectedLimit: number;
   } {
-    const existing = this.listDefaultPlaylistTracks(guildId);
+    this.getDefaultPlaylist(guildId, playlistId);
+    const existing = this.listDefaultPlaylistTracks(guildId, playlistId);
     const existingKeys = new Set(existing.map((t) => t.trackKey));
     let nextPos = existing.length;
     const added: DefaultPlaylistTrack[] = [];
@@ -580,9 +650,9 @@ export class AppDatabase {
 
     const insertStmt = this.db.prepare(
       `INSERT INTO guild_default_playlist_tracks (
-        id, guild_id, position, track_key, title, author, url,
+        id, guild_id, playlist_id, position, track_key, title, author, url,
         duration_sec, thumbnail, source, added_by_id, added_by_name, added_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     this.db.exec('BEGIN');
@@ -592,7 +662,7 @@ export class AppDatabase {
           skippedDuplicates++;
           continue;
         }
-        if (nextPos >= maxItems) {
+        if (nextPos >= 500) {
           rejectedLimit++;
           continue;
         }
@@ -601,6 +671,7 @@ export class AppDatabase {
         insertStmt.run(
           id,
           guildId,
+          playlistId,
           nextPos,
           item.trackKey,
           item.title,
@@ -617,6 +688,7 @@ export class AppDatabase {
         added.push({
           id,
           guildId,
+          playlistId,
           position: nextPos,
           trackKey: item.trackKey,
           title: item.title,
@@ -640,9 +712,9 @@ export class AppDatabase {
     return { added, skippedDuplicates, rejectedLimit };
   }
 
-  removeDefaultPlaylistTracks(guildId: string, ids: string[]): DefaultPlaylistTrack[] {
+  removeDefaultPlaylistTracks(guildId: string, ids: string[], playlistId = this.activeDefaultPlaylistId(guildId)): DefaultPlaylistTrack[] {
     if (ids.length === 0) return [];
-    const existing = this.listDefaultPlaylistTracks(guildId);
+    const existing = this.listDefaultPlaylistTracks(guildId, playlistId);
     const idSet = new Set(ids);
     const removed = existing.filter((t) => idSet.has(t.id));
     if (removed.length === 0) return [];
@@ -655,7 +727,7 @@ export class AppDatabase {
       for (const item of removed) {
         delStmt.run(guildId, item.id);
       }
-      this.reindexDefaultPlaylistPositions(guildId);
+      this.reindexDefaultPlaylistPositions(guildId, playlistId);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -673,8 +745,8 @@ export class AppDatabase {
     return removed[0] ?? null;
   }
 
-  moveDefaultPlaylistTrack(guildId: string, fromIndex: number, toIndex: number): boolean {
-    const list = this.listDefaultPlaylistTracks(guildId);
+  moveDefaultPlaylistTrack(guildId: string, fromIndex: number, toIndex: number, playlistId?: string): boolean {
+    const list = this.listDefaultPlaylistTracks(guildId, playlistId);
     if (
       !Number.isInteger(fromIndex) ||
       !Number.isInteger(toIndex) ||
@@ -707,10 +779,8 @@ export class AppDatabase {
     return true;
   }
 
-  clearDefaultPlaylist(guildId: string): number {
-    const count = this.countDefaultPlaylistTracks(guildId);
-    if (count === 0) return 0;
-    this.db.prepare('DELETE FROM guild_default_playlist_tracks WHERE guild_id = ?').run(guildId);
-    return count;
+  clearDefaultPlaylist(guildId: string, playlistId = this.activeDefaultPlaylistId(guildId)): number {
+    return Number(this.db.prepare('DELETE FROM guild_default_playlist_tracks WHERE guild_id = ? AND playlist_id = ?')
+      .run(guildId, playlistId).changes);
   }
 }

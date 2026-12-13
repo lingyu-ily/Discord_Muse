@@ -30,7 +30,15 @@ export class ControlPanelManager {
     this.client = client;
   }
 
+  detachClient(): void {
+    this.client = null;
+    for (const timer of this.updateTimers.values()) clearTimeout(timer);
+    this.updateTimers.clear();
+    this.lastRenderedAt.clear();
+  }
+
   scheduleRefresh(guildId: string, delayMs = 300): void {
+    if (!this.client) return;
     const existing = this.updateTimers.get(guildId);
     if (existing) clearTimeout(existing);
 

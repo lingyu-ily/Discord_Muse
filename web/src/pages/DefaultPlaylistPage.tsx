@@ -20,6 +20,7 @@ import { apiRequest, formatDuration } from '../api';
 import { PlaylistPickerModal } from '../components/PlaylistPickerModal';
 import type {
   DefaultPlaylistMode,
+  DefaultPlaylistSummary,
   DefaultPlaylistTrack,
   GuildPlayerSnapshot,
   GuildSummary,
@@ -29,6 +30,8 @@ import type {
 } from '../types';
 
 interface DefaultPlaylistResponse {
+  playlists: DefaultPlaylistSummary[];
+  playlistId: string;
   settings: {
     defaultPlaylistEnabled: boolean;
     defaultPlaylistMode: DefaultPlaylistMode;
@@ -51,6 +54,19 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
   onStateChange,
   onNotify,
 }) => {
+  const [playlists, setPlaylists] = useState<DefaultPlaylistSummary[]>([]);
+  const [editingId, setEditingId] = useState('');
+  const [dialog, setDialog] = useState<'create' | 'rename' | 'delete' | null>(null);
+  const [draftName, setDraftName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const editing = playlists.find((item) => item.id === editingId);
+  const activeId = playerState?.activeDefaultPlaylistId;
+  const isActive = !!editingId && editingId === activeId;
+  const baseUrl = `/api/guilds/${guild.id}/default-playlist`;
+  const playlistUrl = (action: string) => {
+    if (!editingId) throw new Error('請先選擇要編輯的歌單。');
+    return `${baseUrl}/${action}?playlistId=${encodeURIComponent(editingId)}`;
+  };
   const [tracks, setTracks] = useState<DefaultPlaylistTrack[]>([]);
   const [enabled, setEnabled] = useState(true);
   const [mode, setMode] = useState<DefaultPlaylistMode>('shuffle');
@@ -68,6 +84,15 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
   );
 
   const applyResponse = (data: DefaultPlaylistResponse) => {
+    if (editingId !== data.playlistId) {
+      setSelectedIds(new Set());
+      setSearchResults(null);
+      setPlaylistModal(null);
+      setDialog(null);
+      setLinkInput('');
+    }
+    setEditingId(data.playlistId);
+    setPlaylists(data.playlists);
     setTracks(data.tracks);
     setEnabled(data.settings.defaultPlaylistEnabled);
     setMode(data.settings.defaultPlaylistMode);
@@ -77,11 +102,11 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
     }
   };
 
-  const loadData = async () => {
+  const loadData = async (id?: string) => {
     setLoading(true);
     try {
       const data = await apiRequest<DefaultPlaylistResponse>(
-        `/api/guilds/${guild.id}/default-playlist`,
+        id ? `${baseUrl}?playlistId=${encodeURIComponent(id)}` : baseUrl,
       );
       applyResponse(data);
     } catch (err) {
@@ -92,10 +117,51 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
   };
 
   useEffect(() => {
-    setSelectedIds(new Set());
-    setSearchResults(null);
     void loadData();
   }, [guild.id]);
+
+  // Discord may switch to a playlist created in another browser. Keep the editor pinned.
+  useEffect(() => {
+    if (loading || busy || !editingId || !activeId || playerState?.guildId !== guild.id) return;
+    const known = playlists.find((p) => p.id === activeId);
+    if (known?.name === playerState.activeDefaultPlaylistName && known?.trackCount === playerState.defaultPlaylistCount) return;
+    let cancelled = false;
+    void apiRequest<DefaultPlaylistResponse>(`${baseUrl}?playlistId=${encodeURIComponent(editingId)}`)
+      .then((data) => {
+        if (cancelled) return;
+        setPlaylists(data.playlists);
+        setTracks(data.tracks);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err.status === 404) void loadData();
+        else onNotify(err.message, 'error');
+      });
+    return () => { cancelled = true; };
+  }, [activeId, playerState?.activeDefaultPlaylistName, playerState?.defaultPlaylistCount, editingId, busy, loading]);
+
+  const managePlaylist = async (action: 'create' | 'rename' | 'delete' | 'activate') => {
+    setBusy(true);
+    try {
+      const data = await apiRequest<DefaultPlaylistResponse>(`${baseUrl}/manage`, {
+        method: 'POST',
+        body: JSON.stringify({ action, playlistId: editingId, name: draftName.trim() }),
+      });
+      applyResponse(data);
+      setDialog(null);
+      const messages = {
+        create: '已新增歌單，可開始加入歌曲',
+        rename: '已更新歌單名稱',
+        delete: '已刪除歌單',
+        activate: `已選用「${data.state.activeDefaultPlaylistName}」，保留目前歌曲及待播佇列`,
+      };
+      onNotify(messages[action], 'success');
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (playerState?.voiceChannelId) {
@@ -138,31 +204,39 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
       }
     >,
   ) => {
-    const res = await apiRequest<
-      DefaultPlaylistResponse & {
-        addedCount: number;
-        skippedDuplicates: number;
-        rejectedLimit: number;
-      }
-    >(`/api/guilds/${guild.id}/default-playlist/tracks`, {
-      method: 'POST',
-      body: JSON.stringify({ tracks: items }),
-    });
-    applyResponse(res);
-    const notes: string[] = [];
-    if (res.skippedDuplicates > 0) notes.push(`略過 ${res.skippedDuplicates} 首重複`);
-    if (res.rejectedLimit > 0) notes.push(`超出上限略過 ${res.rejectedLimit} 首`);
-    const extra = notes.length > 0 ? `（${notes.join('，')}）` : '';
-    onNotify(
-      res.addedCount > 0
-        ? `已新增 ${res.addedCount} 首曲目至預設播放清單${extra}`
-        : `未新增任何曲目${extra}`,
-      res.addedCount > 0 ? 'success' : 'error',
-    );
+    setBusy(true);
+    try {
+      const res = await apiRequest<
+        DefaultPlaylistResponse & {
+          addedCount: number;
+          skippedDuplicates: number;
+          rejectedLimit: number;
+        }
+      >(playlistUrl('tracks'), {
+        method: 'POST',
+        body: JSON.stringify({ tracks: items }),
+      });
+      applyResponse(res);
+      const notes: string[] = [];
+      if (res.skippedDuplicates > 0) notes.push(`略過 ${res.skippedDuplicates} 首重複`);
+      if (res.rejectedLimit > 0) notes.push(`超出上限略過 ${res.rejectedLimit} 首`);
+      const extra = notes.length > 0 ? `（${notes.join('，')}）` : '';
+      onNotify(
+        res.addedCount > 0
+          ? `已新增 ${res.addedCount} 首曲目至預設播放清單${extra}`
+          : `未新增任何曲目${extra}`,
+        res.addedCount > 0 ? 'success' : 'error',
+      );
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleSubmitLink = async (e?: React.FormEvent, resolveMode: 'auto' | 'search' = 'auto') => {
     e?.preventDefault();
+    if (locked || !editing) return;
     const query = linkInput.trim();
     if (!query) return;
 
@@ -208,9 +282,10 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
 
   const handleRemoveIds = async (ids: string[]) => {
     if (ids.length === 0) return;
+    setBusy(true);
     try {
       const res = await apiRequest<DefaultPlaylistResponse & { removedCount: number }>(
-        `/api/guilds/${guild.id}/default-playlist/remove`,
+        playlistUrl('remove'),
         {
           method: 'POST',
           body: JSON.stringify({ ids }),
@@ -225,13 +300,16 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
       onNotify(`已移除 ${res.removedCount} 首預設清單曲目`, 'success');
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleMove = async (from: number, to: number) => {
+    setBusy(true);
     try {
       const res = await apiRequest<DefaultPlaylistResponse>(
-        `/api/guilds/${guild.id}/default-playlist/move`,
+        playlistUrl('move'),
         {
           method: 'POST',
           body: JSON.stringify({ from, to }),
@@ -240,15 +318,18 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
       applyResponse(res);
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleClear = async () => {
     if (tracks.length === 0) return;
-    if (!window.confirm(`確定要清空所有 ${tracks.length} 首預設播放清單曲目嗎？`)) return;
+    if (!window.confirm(`確定要清空「${editing?.name}」的 ${tracks.length} 首曲目嗎？`)) return;
+    setBusy(true);
     try {
       const res = await apiRequest<DefaultPlaylistResponse & { removedCount: number }>(
-        `/api/guilds/${guild.id}/default-playlist/clear`,
+        playlistUrl('clear'),
         { method: 'POST' },
       );
       applyResponse(res);
@@ -256,13 +337,16 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
       onNotify(`已清空 ${res.removedCount} 首預設播放清單曲目`, 'success');
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handlePlayNow = async () => {
+    setBusy(true);
     try {
       const res = await apiRequest<{ result: string; state: GuildPlayerSnapshot }>(
-        `/api/guilds/${guild.id}/default-playlist/play`,
+        playlistUrl('play'),
         {
           method: 'POST',
           body: JSON.stringify({
@@ -287,8 +371,13 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
       onNotify(info.text, info.type);
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
     }
   };
+
+  const locked = loading || busy || resolving || savingSettings;
+  const buttonStyle = 'rounded-xl bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-semibold text-slate-200 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed';
 
   return (
     <div className="space-y-6 max-w-5xl">
@@ -300,7 +389,7 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
             預設播放清單 — {guild.name}
           </h2>
           <p className="text-sm text-slate-400 mt-0.5">
-            當機器人在語音頻道且沒有待播歌曲時自動播放此清單（支援單曲新增與 YouTube 合輯匯入）
+            佇列播完後自動接播使用中的歌單。也可在 Discord「佇列管理」切換。
           </p>
         </div>
 
@@ -321,16 +410,86 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
           )}
           <button
             type="button"
-            disabled={!enabled || tracks.length === 0}
+            disabled={locked || !isActive || !enabled || tracks.length === 0}
             onClick={() => void handlePlayNow()}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white cursor-pointer"
           >
             <Play className="h-4 w-4" />
-            立即播放預設清單
+            立即播放使用中的歌單
           </button>
         </div>
       </div>
 
+      <section className="rounded-2xl border border-slate-700/80 bg-slate-900/80 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="flex items-center gap-2 font-semibold text-white">
+            <ListMusic className="h-5 w-5 text-indigo-400" />伺服器歌單
+            <span className="text-xs font-normal text-slate-400">共 {playlists.length} 份</span>
+          </h3>
+          <div className="flex items-center gap-2 min-w-0 rounded-full bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-300">
+            <Radio className="h-4 w-4 shrink-0" />
+            <span className="truncate">使用中 · {playerState?.activeDefaultPlaylistName ?? '載入中'}</span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex flex-1 min-w-48 items-center gap-3 text-sm text-slate-300">
+            <span className="shrink-0">編輯中</span>
+            <select
+              className="min-w-0 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500"
+              value={editingId}
+              onChange={(e) => void loadData(e.target.value)}
+              disabled={locked || !!dialog}
+            >
+              {playlists.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}（{p.trackCount} 首）{p.id === activeId ? ' · 使用中' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button className={buttonStyle} disabled={locked || !!dialog || !editing}
+            onClick={() => { setDraftName(editing!.name); setDialog('rename'); }}>重新命名</button>
+          <button className={buttonStyle + ' text-rose-300'} disabled={locked || !!dialog || !editing || isActive}
+            title={isActive ? '請先切換至其他歌單' : '刪除這份歌單'}
+            onClick={() => setDialog('delete')}>刪除歌單</button>
+          <button className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold px-3 py-2 disabled:opacity-40 cursor-pointer"
+            disabled={locked || !!dialog} onClick={() => { setDraftName(''); setDialog('create'); }}>
+            <Plus className="h-4 w-4" />新增歌單
+          </button>
+        </div>
+        {dialog ? (
+          <form className="flex items-center flex-wrap gap-2 border-t border-slate-800 pt-4"
+            onSubmit={(e) => { e.preventDefault(); void managePlaylist(dialog); }}>
+            {dialog === 'delete' ? (
+              <p className="flex-1 min-w-48 text-sm text-rose-300 break-all">
+                確定刪除「{editing?.name}」和其中的 {tracks.length} 首曲目？此操作無法復原。
+              </p>
+            ) : (
+              <input autoFocus required maxLength={80} aria-label="歌單名稱" placeholder="輸入歌單名稱"
+                className="flex-1 min-w-48 rounded-xl bg-slate-950 border border-indigo-500/60 px-3 py-2 text-sm text-white"
+                value={draftName} onChange={(e) => setDraftName(e.target.value)} />
+            )}
+            <button type="button" className={buttonStyle} disabled={busy} onClick={() => setDialog(null)}>取消</button>
+            <button type="submit" disabled={busy || (dialog === 'delete' ? isActive : !draftName.trim())}
+              className={`rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-40 cursor-pointer ${dialog === 'delete' ? 'bg-rose-600' : 'bg-indigo-600'}`}>
+              {dialog === 'delete' ? '確認刪除' : dialog === 'create' ? '建立歌單' : '儲存名稱'}
+            </button>
+          </form>
+        ) : (
+          <div className="flex flex-wrap justify-between items-center gap-2">
+            <p className="text-xs text-slate-400">
+              {isActive ? '目前正在編輯使用中的歌單。' : '編輯此歌單不會切換目前的播放來源。'}
+              下方播放設定由所有歌單共用。
+            </p>
+            {!isActive && editing && (
+              <button disabled={locked} onClick={() => void managePlaylist('activate')}
+                className="rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white px-4 py-2 disabled:opacity-40 cursor-pointer">
+                設為使用中
+              </button>
+            )}
+          </div>
+        )}
+      </section>
       {/* Behavior Settings Card */}
       <div className="grid md:grid-cols-3 gap-4">
         <label className="flex items-center justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-4 cursor-pointer">
@@ -402,229 +561,232 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
         </label>
       </div>
 
-      {/* Add Track / Import Playlist Bar */}
-      <form
-        onSubmit={(e) => void handleSubmitLink(e, 'auto')}
-        className="rounded-2xl border border-indigo-500/30 bg-slate-900/90 p-3 shadow-lg shadow-indigo-950/20"
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 min-w-[240px]">
-            <Link2 className="h-4 w-4 text-indigo-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={linkInput}
-              onChange={(e) => setLinkInput(e.target.value)}
-              placeholder="貼上音樂連結、YouTube 播放清單 / &list= 合輯網址，或輸入歌名加入預設清單..."
-              className="w-full rounded-xl border border-slate-700/80 bg-slate-950/80 pl-10 pr-20 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25"
-            />
+      <fieldset disabled={loading || busy || !editing || !!dialog} className="space-y-6 min-w-0">
+        {/* Add Track / Import Playlist Bar */}
+        <form
+          onSubmit={(e) => void handleSubmitLink(e, 'auto')}
+          className="rounded-2xl border border-indigo-500/30 bg-slate-900/90 p-3 shadow-lg shadow-indigo-950/20"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[240px]">
+              <Link2 className="h-4 w-4 text-indigo-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={linkInput}
+                onChange={(e) => setLinkInput(e.target.value)}
+                placeholder="貼上音樂連結、YouTube 播放清單 / &list= 合輯網址，或輸入歌名加入預設清單..."
+                className="w-full rounded-xl border border-slate-700/80 bg-slate-950/80 pl-10 pr-20 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25"
+              />
+              <button
+                type="button"
+                onClick={() => void handlePasteClipboard()}
+                className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5" />
+                貼上
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => void handlePasteClipboard()}
-              className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
+              disabled={resolving || !linkInput.trim()}
+              onClick={() => void handleSubmitLink(undefined, 'search')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-semibold text-slate-200 cursor-pointer"
             >
-              <ClipboardPaste className="h-3.5 w-3.5" />
-              貼上
+              <Search className="h-4 w-4" />
+              搜尋加入
+            </button>
+
+            <button
+              type="submit"
+              disabled={resolving || !linkInput.trim()}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+            >
+              {resolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+              {resolving ? '解析中...' : '加入預設清單'}
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={resolving || !linkInput.trim()}
-            onClick={() => void handleSubmitLink(undefined, 'search')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-semibold text-slate-200 cursor-pointer"
-          >
-            <Search className="h-4 w-4" />
-            搜尋加入
-          </button>
-
-          <button
-            type="submit"
-            disabled={resolving || !linkInput.trim()}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
-          >
-            {resolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-            {resolving ? '解析中...' : '加入預設清單'}
-          </button>
-        </div>
-
-        {searchResults && (
-          <div className="mt-3 rounded-xl border border-slate-800 bg-slate-950/90 max-h-64 overflow-y-auto divide-y divide-slate-800/70">
-            <div className="flex items-center justify-between px-3 py-2 text-xs text-slate-400">
-              <span>搜尋結果（點擊即可加入預設播放清單）</span>
-              <button
-                type="button"
-                onClick={() => setSearchResults(null)}
-                className="text-slate-400 hover:text-white cursor-pointer"
-              >
-                關閉
-              </button>
-            </div>
-            {searchResults.map((item) => (
-              <button
-                key={`${item.trackKey}-${item.index}`}
-                type="button"
-                onClick={() => {
-                  void addTracks([item]).then(() => {
-                    setSearchResults(null);
-                    setLinkInput('');
-                  });
-                }}
-                className="w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-slate-800/70 cursor-pointer"
-              >
-                {item.thumbnail && (
-                  <img src={item.thumbnail} alt="" className="h-8 w-11 rounded object-cover" />
-                )}
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm text-slate-100 truncate">{item.title}</div>
-                  <div className="text-xs text-slate-400 truncate">{item.author}</div>
-                </div>
-                <span className="text-xs font-mono text-slate-400">
-                  {formatDuration(item.durationSec)}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-      </form>
-
-      {/* Tracks Table */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ListMusic className="h-5 w-5 text-indigo-400" />
-            <h3 className="font-semibold text-white">預設曲目清單 ({tracks.length} / 500 首)</h3>
-          </div>
-          <div className="flex items-center gap-2">
-            {selectedIds.size > 0 && (
-              <button
-                type="button"
-                onClick={() => void handleRemoveIds([...selectedIds])}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                移除已選 ({selectedIds.size})
-              </button>
-            )}
-            {tracks.length > 0 && (
-              <button
-                type="button"
-                onClick={() => void handleClear()}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 cursor-pointer"
-              >
-                清空預設清單
-              </button>
-            )}
-          </div>
-        </div>
-
-        {loading ? (
-          <div className="p-10 text-center text-sm text-slate-400">載入預設播放清單中...</div>
-        ) : tracks.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500">
-            目前尚未加入任何曲目。貼上音樂連結或 YouTube 播放清單網址即可開始建立本伺服器的預設電台！
-          </div>
-        ) : (
-          <div className="divide-y divide-slate-800/70">
-            {tracks.map((item, idx) => {
-              const checked = selectedIds.has(item.id);
-              return (
-                <div
-                  key={item.id}
-                  className={`px-4 py-3 flex items-center gap-3 transition ${
-                    checked ? 'bg-indigo-500/10' : 'hover:bg-slate-800/40'
-                  }`}
+          {searchResults && (
+            <div className="mt-3 rounded-xl border border-slate-800 bg-slate-950/90 max-h-64 overflow-y-auto divide-y divide-slate-800/70">
+              <div className="flex items-center justify-between px-3 py-2 text-xs text-slate-400">
+                <span>搜尋結果（點擊即可加入預設播放清單）</span>
+                <button
+                  type="button"
+                  onClick={() => setSearchResults(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer"
                 >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedIds((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(item.id)) next.delete(item.id);
-                        else next.add(item.id);
-                        return next;
-                      })
-                    }
-                    className="text-slate-400 hover:text-indigo-400 cursor-pointer"
-                  >
-                    {checked ? (
-                      <CheckSquare className="h-4 w-4 text-indigo-400" />
-                    ) : (
-                      <Square className="h-4 w-4" />
-                    )}
-                  </button>
-
-                  <span className="text-xs font-mono text-slate-500 w-6 text-right">
-                    {idx + 1}
-                  </span>
-
+                  關閉
+                </button>
+              </div>
+              {searchResults.map((item) => (
+                <button
+                  key={`${item.trackKey}-${item.index}`}
+                  type="button"
+                  onClick={() => {
+                    void addTracks([item]).then(() => {
+                      setSearchResults(null);
+                      setLinkInput('');
+                    });
+                  }}
+                  className="w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-slate-800/70 cursor-pointer"
+                >
                   {item.thumbnail && (
-                    <img
-                      src={item.thumbnail}
-                      alt=""
-                      className="h-10 w-14 rounded-lg object-cover bg-slate-800 shrink-0"
-                    />
+                    <img src={item.thumbnail} alt="" className="h-8 w-11 rounded object-cover" />
                   )}
-
                   <div className="min-w-0 flex-1">
-                    <a
-                      href={item.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-sm font-medium text-slate-100 hover:text-indigo-300 truncate block"
-                    >
-                      {item.title}
-                    </a>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 mt-0.5">
-                      <span className="truncate">{item.author}</span>
-                      <span>•</span>
-                      <span>新增者：{item.addedByName}</span>
-                      {item.cacheState === 'cached' && (
-                        <>
-                          <span>•</span>
-                          <span className="text-emerald-400">💾 已緩存</span>
-                        </>
-                      )}
-                    </div>
+                    <div className="text-sm text-slate-100 truncate">{item.title}</div>
+                    <div className="text-xs text-slate-400 truncate">{item.author}</div>
                   </div>
-
-                  <span className="text-xs font-mono text-slate-400 shrink-0">
+                  <span className="text-xs font-mono text-slate-400">
                     {formatDuration(item.durationSec)}
                   </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </form>
 
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      disabled={idx === 0}
-                      onClick={() => void handleMove(idx, idx - 1)}
-                      className="p-1.5 rounded-lg hover:bg-slate-700 disabled:opacity-30 text-slate-400 cursor-pointer"
-                      title="上移"
-                    >
-                      <ArrowUp className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={idx === tracks.length - 1}
-                      onClick={() => void handleMove(idx, idx + 1)}
-                      className="p-1.5 rounded-lg hover:bg-slate-700 disabled:opacity-30 text-slate-400 cursor-pointer"
-                      title="下移"
-                    >
-                      <ArrowDown className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveIds([item.id])}
-                      className="p-1.5 rounded-lg hover:bg-rose-600/30 text-slate-400 hover:text-rose-300 cursor-pointer"
-                      title="移除"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+        {/* Tracks Table */}
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ListMusic className="h-5 w-5 text-indigo-400" />
+              <h3 className="font-semibold text-white break-all">{editing?.name || '預設歌單'}（{tracks.length} / 500 首）</h3>
+            </div>
+            <div className="flex items-center gap-2">
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleRemoveIds([...selectedIds])}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  移除已選 ({selectedIds.size})
+                </button>
+              )}
+              {tracks.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleClear()}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 cursor-pointer"
+                >
+                  清空這份歌單
+                </button>
+              )}
+            </div>
           </div>
-        )}
-      </div>
+
+          {loading ? (
+            <div className="p-10 text-center text-sm text-slate-400">載入預設播放清單中...</div>
+          ) : tracks.length === 0 ? (
+            <div className="p-10 text-center text-sm text-slate-500">
+              目前尚未加入任何曲目。貼上音樂連結或 YouTube 播放清單網址即可開始建立本伺服器的預設電台！
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-800/70">
+              {tracks.map((item, idx) => {
+                const checked = selectedIds.has(item.id);
+                return (
+                  <div
+                    key={item.id}
+                    className={`px-4 py-3 flex items-center gap-3 transition ${
+                      checked ? 'bg-indigo-500/10' : 'hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(item.id)) next.delete(item.id);
+                          else next.add(item.id);
+                          return next;
+                        })
+                      }
+                      className="text-slate-400 hover:text-indigo-400 cursor-pointer"
+                    >
+                      {checked ? (
+                        <CheckSquare className="h-4 w-4 text-indigo-400" />
+                      ) : (
+                        <Square className="h-4 w-4" />
+                      )}
+                    </button>
+
+                    <span className="text-xs font-mono text-slate-500 w-6 text-right">
+                      {idx + 1}
+                    </span>
+
+                    {item.thumbnail && (
+                      <img
+                        src={item.thumbnail}
+                        alt=""
+                        className="h-10 w-14 rounded-lg object-cover bg-slate-800 shrink-0"
+                      />
+                    )}
+
+                    <div className="min-w-0 flex-1">
+                      <a
+                        href={item.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-sm font-medium text-slate-100 hover:text-indigo-300 truncate block"
+                      >
+                        {item.title}
+                      </a>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 mt-0.5">
+                        <span className="truncate">{item.author}</span>
+                        <span>•</span>
+                        <span>新增者：{item.addedByName}</span>
+                        {item.cacheState === 'cached' && (
+                          <>
+                            <span>•</span>
+                            <span className="text-emerald-400">💾 已緩存</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <span className="text-xs font-mono text-slate-400 shrink-0">
+                      {formatDuration(item.durationSec)}
+                    </span>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => void handleMove(idx, idx - 1)}
+                        className="p-1.5 rounded-lg hover:bg-slate-700 disabled:opacity-30 text-slate-400 cursor-pointer"
+                        title="上移"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === tracks.length - 1}
+                        onClick={() => void handleMove(idx, idx + 1)}
+                        className="p-1.5 rounded-lg hover:bg-slate-700 disabled:opacity-30 text-slate-400 cursor-pointer"
+                        title="下移"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveIds([item.id])}
+                        className="p-1.5 rounded-lg hover:bg-rose-600/30 text-slate-400 hover:text-rose-300 cursor-pointer"
+                        title="移除"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+      </fieldset>
 
       {/* Reuse Playlist Picker Modal for importing playlists */}
       {playlistModal && (

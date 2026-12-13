@@ -56,6 +56,13 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       track_fade_sec REAL NOT NULL DEFAULT 3.0
     );
 
+    CREATE TABLE IF NOT EXISTS guild_default_playlists (
+      id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      name TEXT NOT NULL COLLATE NOCASE,
+      UNIQUE(guild_id, name)
+    );
+
     CREATE TABLE IF NOT EXISTS guild_default_playlist_tracks (
       id TEXT PRIMARY KEY,
       guild_id TEXT NOT NULL,
@@ -185,6 +192,49 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
     db.exec(
       'ALTER TABLE guild_settings ADD COLUMN track_fade_sec REAL NOT NULL DEFAULT 3.0',
     );
+  }
+
+  // Upgrade in place so track IDs, metadata and positions survive the migration.
+  const trackCols = db.prepare('PRAGMA table_info(guild_default_playlist_tracks)').all();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!guildCols.some((c) => c.name === 'active_default_playlist_id')) {
+      db.exec('ALTER TABLE guild_settings ADD COLUMN active_default_playlist_id TEXT REFERENCES guild_default_playlists(id)');
+    }
+    if (!trackCols.some((c) => c.name === 'playlist_id')) {
+      db.exec(`
+        ALTER TABLE guild_default_playlist_tracks ADD COLUMN playlist_id TEXT
+          REFERENCES guild_default_playlists(id) ON DELETE CASCADE;
+        INSERT OR IGNORE INTO guild_settings (guild_id)
+          SELECT DISTINCT guild_id FROM guild_default_playlist_tracks;
+        INSERT INTO guild_default_playlists (id, guild_id, name)
+          SELECT lower(hex(randomblob(16))), guild_id, '預設歌單' FROM guild_settings;
+        UPDATE guild_settings SET active_default_playlist_id = (
+          SELECT id FROM guild_default_playlists WHERE guild_id = guild_settings.guild_id
+        );
+        UPDATE guild_default_playlist_tracks SET playlist_id = (
+          SELECT active_default_playlist_id FROM guild_settings
+          WHERE guild_id = guild_default_playlist_tracks.guild_id
+        );
+      `);
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_playlist_tracks_position
+        ON guild_default_playlist_tracks(guild_id, playlist_id, position, added_at);
+      CREATE TRIGGER IF NOT EXISTS seed_default_playlist AFTER INSERT ON guild_settings
+      WHEN NEW.active_default_playlist_id IS NULL
+      BEGIN
+        INSERT INTO guild_default_playlists (id, guild_id, name)
+          VALUES (lower(hex(randomblob(16))), NEW.guild_id, '預設歌單');
+        UPDATE guild_settings SET active_default_playlist_id = (
+          SELECT id FROM guild_default_playlists WHERE guild_id = NEW.guild_id
+        ) WHERE guild_id = NEW.guild_id;
+      END;
+      COMMIT;
+    `);
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
   }
 
   return db;

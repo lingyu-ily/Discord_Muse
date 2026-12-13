@@ -2,6 +2,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  escapeMarkdown,
   ContainerBuilder,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
@@ -51,7 +52,7 @@ export function buildQueueViewPayload(snap: GuildPlayerSnapshot): V2MessagePaylo
     new ButtonBuilder()
       .setCustomId('player:manage_queue')
       .setEmoji('🗂️')
-      .setLabel('管理佇列（僅自己可見移除選單）')
+      .setLabel('管理佇列與預設歌單（僅自己可見）')
       .setStyle(ButtonStyle.Primary),
   );
 
@@ -230,6 +231,7 @@ export function buildDefaultPlaylistViewPayload(
   tracks: DefaultPlaylistTrack[],
   settings: GuildSettings,
   requestedPage = 1,
+  playlistName = '預設歌單',
 ): V2MessagePayload {
   const pageSize = 15;
   const totalPages = Math.max(1, Math.ceil(tracks.length / pageSize));
@@ -256,7 +258,7 @@ export function buildDefaultPlaylistViewPayload(
     .addTextDisplayComponents(
       createTextDisplay(
         [
-          `### 📻 預設播放清單 (${tracks.length} 首)`,
+          `### 📻 預設播放清單 · ${escapeMarkdown(playlistName)} (${tracks.length} 首)`,
           `狀態：**${settings.defaultPlaylistEnabled ? '已啟用' : '已停用'}**　｜　順序：**${modeLabel}**　｜　新點歌：**${interruptLabel}**`,
         ].join('\n'),
       ),

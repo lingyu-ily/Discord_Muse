@@ -16,7 +16,7 @@ import type { DiscordBot } from '../discord/bot.js';
 import type { ControlPanelManager } from '../discord/panelManager.js';
 import type { PresenceManager } from '../discord/presenceManager.js';
 import type { ActionLogService } from '../services/actionLogService.js';
-import type { ActionLogEntry, ActionSource, GuildPlayerSnapshot, LoopMode, Track } from '../types/music.js';
+import type { ActionLogEntry, ActionSource, DefaultPlaylistSummary, GuildPlayerSnapshot, LoopMode, Track } from '../types/music.js';
 import { formatBytes, formatDuration, truncate } from '../utils/format.js';
 import {
   SESSION_COOKIE_NAME,
@@ -608,13 +608,15 @@ export function createWebServer(deps: WebServerDeps) {
 
   // ==================== Default Playlist Endpoints ====================
 
-  const buildDefaultPlaylistResponse = (guildId: string) => {
+  const buildDefaultPlaylistResponse = (guildId: string, playlistId = db.activeDefaultPlaylistId(guildId)) => {
     const s = db.getGuildSettings(guildId);
-    const tracks = db.listDefaultPlaylistTracks(guildId).map((t) => {
+    const tracks = db.listDefaultPlaylistTracks(guildId, playlistId).map((t) => {
       const st = cache.getTrackCacheStatus(t.trackKey);
       return { ...t, cacheState: st.state, cacheProgress: st.progress };
     });
     return {
+      playlists: db.listDefaultPlaylists(guildId),
+      playlistId,
       settings: {
         defaultPlaylistEnabled: s.defaultPlaylistEnabled,
         defaultPlaylistMode: s.defaultPlaylistMode,
@@ -625,13 +627,81 @@ export function createWebServer(deps: WebServerDeps) {
     };
   };
 
+  const managementSchema = z.discriminatedUnion('action', [
+    z.object({ action: z.literal('create'), name: z.string() }),
+    z.object({ action: z.literal('rename'), playlistId: z.string().min(1), name: z.string() }),
+    z.object({ action: z.literal('delete'), playlistId: z.string().min(1) }),
+    z.object({ action: z.literal('activate'), playlistId: z.string().min(1) }),
+  ]);
+
+  api.post('/guilds/:guildId/default-playlist/manage', async (req, res) => {
+    const { guildId } = req.params;
+    const parsed = managementSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: '請提供歌單名稱或指定歌單。' });
+      return;
+    }
+    const op = parsed.data;
+    const player = players.getOrCreate(guildId);
+    const actor = getWebActor(res);
+    try {
+      let target: DefaultPlaylistSummary;
+      let action: string;
+      let changed = true;
+      if (op.action === 'create') {
+        target = db.createDefaultPlaylist(guildId, op.name);
+        action = '新增預設歌單';
+      } else {
+        target = db.getDefaultPlaylist(guildId, op.playlistId);
+        if (op.action === 'rename') {
+          target = db.renameDefaultPlaylist(guildId, target.id, op.name);
+          if (target.id === db.activeDefaultPlaylistId(guildId)) player.notifyPlaylistRenamed();
+          action = '重新命名預設歌單';
+        } else if (op.action === 'delete') {
+          db.deleteDefaultPlaylist(guildId, target.id);
+          action = '刪除預設歌單';
+        } else {
+          changed = player.selectDefaultPlaylist(target.id);
+          action = '切換預設歌單';
+        }
+      }
+      if (changed) {
+        await actionLogs.log({
+          guildId, actorId: actor.id, actorName: actor.name, source: 'web',
+          action, details: `「${target.name}」（${target.trackCount} 首）`,
+        });
+      }
+      res.json(buildDefaultPlaylistResponse(guildId, op.action === 'delete' ? undefined : target.id));
+    } catch (error) {
+      res.status(400).json({ error: (error as Error).message });
+    }
+  });
+
+  // Pin each operation to the requested playlist. Legacy calls omit the ID.
+  api.use('/guilds/:guildId/default-playlist', (req, res, next) => {
+    const { guildId } = req.params;
+    const id = req.query.playlistId;
+    if (id !== undefined && (typeof id !== 'string' || !id)) {
+      res.status(400).json({ error: '歌單 ID 格式不正確。' });
+      return;
+    }
+    try {
+      res.locals.playlist = db.getDefaultPlaylist(guildId, id);
+    } catch {
+      res.status(404).json({ error: '找不到這份歌單，請重新整理。' });
+      return;
+    }
+    next();
+  });
+
   api.get('/guilds/:guildId/default-playlist', (req, res) => {
-    res.json(buildDefaultPlaylistResponse(req.params.guildId));
+    res.json(buildDefaultPlaylistResponse(req.params.guildId, res.locals.playlist.id));
   });
 
   api.post('/guilds/:guildId/default-playlist/tracks', async (req, res) => {
+    const playlist = res.locals.playlist as DefaultPlaylistSummary;
     const schema = z.object({
-      tracks: z.array(enqueueItemSchema).min(1).max(200),
+      tracks: z.array(enqueueItemSchema).min(1).max(500),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -656,10 +726,11 @@ export function createWebServer(deps: WebServerDeps) {
         addedByName: actor.name,
         addedAt: now,
       })),
+      playlist.id,
     );
 
     const player = players.getOrCreate(guildId);
-    player.onDefaultPlaylistChanged();
+    player.onDefaultPlaylistChanged(playlist.id);
     panelManager.scheduleRefresh(guildId, 200);
 
     if (added.length > 0) {
@@ -673,7 +744,7 @@ export function createWebServer(deps: WebServerDeps) {
         actorName: actor.name,
         source: 'web',
         action: '新增預設播放清單曲目',
-        details: summary,
+        details: `「${playlist.name}」${summary}`,
       });
     }
 
@@ -682,11 +753,12 @@ export function createWebServer(deps: WebServerDeps) {
       addedCount: added.length,
       skippedDuplicates,
       rejectedLimit,
-      ...buildDefaultPlaylistResponse(guildId),
+      ...buildDefaultPlaylistResponse(guildId, playlist.id),
     });
   });
 
   api.post('/guilds/:guildId/default-playlist/remove', async (req, res) => {
+    const playlist = res.locals.playlist as DefaultPlaylistSummary;
     const guildId = req.params.guildId;
     const ids = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : null;
     const indices = Array.isArray(req.body?.indices) ? (req.body.indices as number[]) : null;
@@ -695,15 +767,15 @@ export function createWebServer(deps: WebServerDeps) {
     if (ids) {
       targetIds = ids;
     } else if (indices) {
-      const list = db.listDefaultPlaylistTracks(guildId);
+      const list = db.listDefaultPlaylistTracks(guildId, playlist.id);
       targetIds = indices
         .filter((i) => Number.isInteger(i) && i >= 0 && i < list.length)
         .map((i) => list[i].id);
     }
 
-    const removed = db.removeDefaultPlaylistTracks(guildId, targetIds);
+    const removed = db.removeDefaultPlaylistTracks(guildId, targetIds, playlist.id);
     const player = players.getOrCreate(guildId);
-    player.onDefaultPlaylistChanged();
+    player.onDefaultPlaylistChanged(playlist.id);
     panelManager.scheduleRefresh(guildId, 200);
 
     if (removed.length > 0) {
@@ -714,27 +786,28 @@ export function createWebServer(deps: WebServerDeps) {
         actorName: actor.name,
         source: 'web',
         action: '移除預設播放清單曲目',
-        details: `移除 ${removed.length} 首：${removed.slice(0, 3).map((t) => truncate(t.title, 35)).join('、')}`,
+        details: `「${playlist.name}」移除 ${removed.length} 首：${removed.slice(0, 3).map((t) => truncate(t.title, 35)).join('、')}`,
       });
     }
 
     res.json({
       ok: true,
       removedCount: removed.length,
-      ...buildDefaultPlaylistResponse(guildId),
+      ...buildDefaultPlaylistResponse(guildId, playlist.id),
     });
   });
 
   api.post('/guilds/:guildId/default-playlist/move', async (req, res) => {
+    const playlist = res.locals.playlist as DefaultPlaylistSummary;
     const guildId = req.params.guildId;
     const from = Number(req.body?.from);
     const to = Number(req.body?.to);
-    const ok = db.moveDefaultPlaylistTrack(guildId, from, to);
+    const ok = db.moveDefaultPlaylistTrack(guildId, from, to, playlist.id);
     if (!ok) {
       res.status(400).json({ error: '無效的預設播放清單索引。' });
       return;
     }
-    players.getOrCreate(guildId).onDefaultPlaylistChanged();
+    players.getOrCreate(guildId).onDefaultPlaylistChanged(playlist.id);
     const actor = getWebActor(res);
     await actionLogs.log({
       guildId,
@@ -742,15 +815,16 @@ export function createWebServer(deps: WebServerDeps) {
       actorName: actor.name,
       source: 'web',
       action: '調整預設播放清單順序',
-      details: `將第 ${from + 1} 首移動至第 ${to + 1} 首`,
+      details: `「${playlist.name}」將第 ${from + 1} 首移動至第 ${to + 1} 首`,
     });
-    res.json({ ok: true, ...buildDefaultPlaylistResponse(guildId) });
+    res.json({ ok: true, ...buildDefaultPlaylistResponse(guildId, playlist.id) });
   });
 
   api.post('/guilds/:guildId/default-playlist/clear', async (req, res) => {
+    const playlist = res.locals.playlist as DefaultPlaylistSummary;
     const guildId = req.params.guildId;
-    const removedCount = db.clearDefaultPlaylist(guildId);
-    players.getOrCreate(guildId).onDefaultPlaylistChanged();
+    const removedCount = db.clearDefaultPlaylist(guildId, playlist.id);
+    players.getOrCreate(guildId).onDefaultPlaylistChanged(playlist.id);
     panelManager.scheduleRefresh(guildId, 200);
     const actor = getWebActor(res);
     await actionLogs.log({
@@ -759,9 +833,9 @@ export function createWebServer(deps: WebServerDeps) {
       actorName: actor.name,
       source: 'web',
       action: '清空預設播放清單',
-      details: `已清空 ${removedCount} 首曲目`,
+      details: `「${playlist.name}」已清空 ${removedCount} 首曲目`,
     });
-    res.json({ ok: true, removedCount, ...buildDefaultPlaylistResponse(guildId) });
+    res.json({ ok: true, removedCount, ...buildDefaultPlaylistResponse(guildId, playlist.id) });
   });
 
   api.post('/guilds/:guildId/default-playlist/play', async (req, res) => {
@@ -771,8 +845,16 @@ export function createWebServer(deps: WebServerDeps) {
       typeof req.body?.voiceChannelId === 'string' ? req.body.voiceChannelId : '';
 
     try {
+      if (res.locals.playlist.id !== db.activeDefaultPlaylistId(guildId)) {
+        res.status(409).json({ error: '請先將這份歌單設為使用中。' });
+        return;
+      }
       if (!player.getVoiceChannelId() && voiceChannelId) {
         await bot.joinVoiceChannelById(guildId, voiceChannelId);
+      }
+      if (res.locals.playlist.id !== db.activeDefaultPlaylistId(guildId)) {
+        res.status(409).json({ error: '使用中的歌單已變更，請先確認要播放的歌單。' });
+        return;
       }
       const result = player.startDefaultPlaylist();
       if (result === 'started') {

@@ -4,6 +4,7 @@ import {
   ChannelType,
   Client,
   Events,
+  escapeMarkdown,
   GatewayIntentBits,
   GuildMember,
   MessageFlags,
@@ -160,6 +161,7 @@ export class DiscordBot {
 
   async stop(): Promise<void> {
     this.ready = false;
+    this.panelManager.detachClient();
     await this.client.destroy();
   }
 
@@ -614,7 +616,7 @@ export class DiscordBot {
           await handleQueueManagerInteraction(interaction, this.players, this.actionLogs, (inter) =>
             inter.guildId && inter.member
               ? this.checkPlaybackControlAccess(inter.member as GuildMember, inter.guildId)
-              : null,
+              : '⚠️ 無法驗證伺服器身分。',
           )
         ) {
           return;
@@ -638,7 +640,7 @@ export class DiscordBot {
           await handleQueueManagerInteraction(interaction, this.players, this.actionLogs, (inter) =>
             inter.guildId && inter.member
               ? this.checkPlaybackControlAccess(inter.member as GuildMember, inter.guildId)
-              : null,
+              : '⚠️ 無法驗證伺服器身分。',
           )
         ) {
           return;
@@ -682,6 +684,8 @@ export class DiscordBot {
     const player = this.players.getOrCreate(session.guildId);
 
     if (session.target === 'default_playlist') {
+      if (!session.defaultPlaylistId) throw new Error('找不到匯入目標，請重新開啟選單。');
+      const target = this.db.getDefaultPlaylist(session.guildId, session.defaultPlaylistId);
       const now = Date.now();
       const { added, skippedDuplicates, rejectedLimit } = this.db.addDefaultPlaylistTracks(
         session.guildId,
@@ -697,9 +701,10 @@ export class DiscordBot {
           addedByName: session.userName,
           addedAt: now,
         })),
+        target.id,
       );
 
-      player.onDefaultPlaylistChanged();
+      player.onDefaultPlaylistChanged(target.id);
       this.panelManager.scheduleRefresh(session.guildId, 200);
 
       const extras: string[] = [];
@@ -709,8 +714,8 @@ export class DiscordBot {
 
       const summary =
         added.length === 1
-          ? `已從「${truncate(session.playlist.title, 40)}」將「${truncate(added[0].title, 50)}」加入預設播放清單${extraText}`
-          : `已從「${truncate(session.playlist.title, 40)}」加入 ${added.length} 首曲目至預設播放清單${extraText}`;
+          ? `已從「${truncate(session.playlist.title, 40)}」將「${truncate(added[0].title, 50)}」加入預設播放清單「${escapeMarkdown(target.name)}」${extraText}`
+          : `已從「${truncate(session.playlist.title, 40)}」加入 ${added.length} 首曲目至預設播放清單「${escapeMarkdown(target.name)}」${extraText}`;
 
       await this.actionLogs.log({
         guildId: session.guildId,
@@ -1414,6 +1419,7 @@ export class DiscordBot {
     const sub = interaction.options.getSubcommand();
     const player = this.players.getOrCreate(guildId);
 
+    const target = this.db.getDefaultPlaylist(guildId);
     if (sub === 'view') {
       const page = interaction.options.getInteger('page') ?? 1;
       const settings = this.db.getGuildSettings(guildId);
@@ -1422,7 +1428,7 @@ export class DiscordBot {
         return { ...t, cacheState: st.state, cacheProgress: st.progress };
       });
       await interaction.reply(
-        toEphemeralV2(buildDefaultPlaylistViewPayload(tracks, settings, page)),
+        toEphemeralV2(buildDefaultPlaylistViewPayload(tracks, settings, page, target.name)),
       );
       return;
     }
@@ -1453,6 +1459,8 @@ export class DiscordBot {
             voiceChannelId: member.voice.channel?.id ?? '',
             playlist,
             target: 'default_playlist',
+            defaultPlaylistId: target.id,
+            headerNotice: `匯入目標：${escapeMarkdown(target.name)}`,
           });
           await interaction.editReply(buildPlaylistPickerPayload(session, 0));
           return;
@@ -1473,15 +1481,16 @@ export class DiscordBot {
             addedByName: actorName,
             addedAt: now,
           })),
+          target.id,
         );
-        player.onDefaultPlaylistChanged();
+        player.onDefaultPlaylistChanged(target.id);
         this.panelManager.scheduleRefresh(guildId, 200);
 
         const extras: string[] = [];
         if (skippedDuplicates > 0) extras.push(`略過 ${skippedDuplicates} 首重複`);
         if (rejectedLimit > 0) extras.push(`超出上限略過 ${rejectedLimit} 首`);
         const extraText = extras.length > 0 ? `（${extras.join('，')}）` : '';
-        const msg = `✅ 已從「${truncate(playlist.title, 45)}」匯入 **${added.length}** 首曲目至預設播放清單${extraText}`;
+        const msg = `✅ 已從「${truncate(playlist.title, 45)}」匯入 **${added.length}** 首曲目至預設播放清單「${escapeMarkdown(target.name)}」${extraText}`;
         await this.actionLogs.log({
           guildId,
           actorId: interaction.user.id,
@@ -1511,7 +1520,7 @@ export class DiscordBot {
           addedByName: actorName,
           addedAt: Date.now(),
         },
-      ]);
+      ], target.id);
 
       if (added.length === 0) {
         const reason = skippedDuplicates > 0 ? '此曲目已存在於預設播放清單中。' : '預設播放清單已達 500 首上限。';
@@ -1519,10 +1528,10 @@ export class DiscordBot {
         return;
       }
 
-      player.onDefaultPlaylistChanged();
+      player.onDefaultPlaylistChanged(target.id);
       this.panelManager.scheduleRefresh(guildId, 200);
 
-      const msg = `✅ 已將 **${truncate(track.title, 70)}** \`[${formatDuration(track.durationSec)}]\` 加入預設播放清單。`;
+      const msg = `✅ 已將 **${truncate(track.title, 70)}** \`[${formatDuration(track.durationSec)}]\` 加入預設播放清單「${escapeMarkdown(target.name)}」。`;
       await this.actionLogs.log({
         guildId,
         actorId: interaction.user.id,
@@ -1544,7 +1553,7 @@ export class DiscordBot {
       }
       player.onDefaultPlaylistChanged();
       this.panelManager.scheduleRefresh(guildId, 200);
-      const msg = `🗑️ 已從預設播放清單移除第 ${index + 1} 首：**${truncate(removed.title, 60)}**`;
+      const msg = `🗑️ 已從「${escapeMarkdown(target.name)}」移除第 ${index + 1} 首：**${truncate(removed.title, 60)}**`;
       await this.actionLogs.log({
         guildId,
         actorId: interaction.user.id,
@@ -1561,7 +1570,7 @@ export class DiscordBot {
       const count = this.db.clearDefaultPlaylist(guildId);
       player.onDefaultPlaylistChanged();
       this.panelManager.scheduleRefresh(guildId, 200);
-      const msg = `🗑️ 已清空預設播放清單（共移除 ${count} 首曲目）。`;
+      const msg = `🗑️ 已清空預設播放清單「${escapeMarkdown(target.name)}」（共移除 ${count} 首曲目）。`;
       await this.actionLogs.log({
         guildId,
         actorId: interaction.user.id,
@@ -1587,7 +1596,7 @@ export class DiscordBot {
         const s = this.db.getGuildSettings(guildId);
         const tracks = this.db.listDefaultPlaylistTracks(guildId);
         await interaction.reply(
-          toEphemeralV2(buildDefaultPlaylistViewPayload(tracks, s, 1)),
+          toEphemeralV2(buildDefaultPlaylistViewPayload(tracks, s, 1, target.name)),
         );
         return;
       }

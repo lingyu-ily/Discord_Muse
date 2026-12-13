@@ -36,6 +36,7 @@ export interface PlaylistPickerSession {
   playlist: PlaylistInspection;
   headerNotice?: string;
   target?: 'queue' | 'default_playlist';
+  defaultPlaylistId?: string;
   createdAt: number;
 }
 

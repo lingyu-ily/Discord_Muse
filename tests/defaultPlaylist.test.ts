@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { BinaryManager } from '../src/audio/binaryManager.js';
@@ -49,6 +50,7 @@ function makeFakeSelectorTracks(count: number): DefaultPlaylistTrack[] {
   return Array.from({ length: count }, (_, i) => ({
     id: `id-${i + 1}`,
     guildId: 'g1',
+    playlistId: 'p1',
     position: i,
     trackKey: `yt_${i + 1}`,
     title: `Track ${i + 1}`,
@@ -79,9 +81,58 @@ function attachMockVoiceConnection(player: GuildPlayer, humanCount: number): voi
   anyPlayer.emptyController.setConnected(true, humanCount);
 }
 
-test('AppDatabase supports default playlist CRUD, deduplication, reordering, and settings', () => {
+test('Legacy playlists migrate in order, isolate guilds and persist selection across restarts', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-muse-defpl-db-'));
-  const db = new AppDatabase(path.join(root, 'test.sqlite'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, 'test.sqlite');
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE guild_settings (
+      guild_id TEXT PRIMARY KEY, empty_channel_timeout_sec INTEGER DEFAULT 180,
+      default_playlist_mode TEXT NOT NULL DEFAULT 'shuffle'
+    );
+    INSERT INTO guild_settings VALUES ('old', 90, 'sequential');
+    CREATE TABLE guild_default_playlist_tracks (
+      id TEXT PRIMARY KEY, guild_id TEXT, position INTEGER, track_key TEXT, title TEXT,
+      author TEXT, url TEXT, duration_sec INTEGER, thumbnail TEXT, source TEXT,
+      added_by_id TEXT, added_by_name TEXT, added_at INTEGER
+    );
+    INSERT INTO guild_default_playlist_tracks (id, guild_id, position, track_key, title, added_at)
+      VALUES ('b', 'old', 1, 'second', 'B', 5), ('a', 'old', 0, 'first', 'A', 6);
+  `);
+  legacy.close();
+  const migrated = new AppDatabase(dbPath);
+  const original = migrated.getDefaultPlaylist('old');
+  assert.equal(original.name, '預設歌單');
+  assert.equal(migrated.getGuildSettings('old').defaultPlaylistMode, 'sequential');
+  assert.deepEqual(migrated.listDefaultPlaylistTracks('old').map((t) => t.id), ['a', 'b']);
+  const second = migrated.createDefaultPlaylist('old', '  第二份  ');
+  assert.equal(second.name, '第二份');
+  assert.throws(() => migrated.createDefaultPlaylist('old', '第二份'));
+  assert.throws(() => migrated.deleteDefaultPlaylist('old', original.id));
+  assert.throws(() => migrated.setActiveDefaultPlaylist('other', second.id));
+  assert.throws(() => migrated.addDefaultPlaylistTracks('other', [makeDefaultTrackInput(1)], second.id));
+  const fill = migrated.addDefaultPlaylistTracks('old',
+    Array.from({ length: 501 }, (_, i) => makeDefaultTrackInput(i)), second.id);
+  assert.equal(fill.added.length, 500);
+  assert.equal(fill.rejectedLimit, 1);
+  assert.equal(migrated.addDefaultPlaylistTracks('old', [makeDefaultTrackInput(1)]).added.length, 1);
+  migrated.setActiveDefaultPlaylist('old', second.id);
+  migrated.close();
+
+  const reopened = new AppDatabase(dbPath);
+  assert.equal(reopened.listDefaultPlaylists('old').length, 2);
+  assert.equal(reopened.activeDefaultPlaylistId('old'), second.id);
+  assert.equal(reopened.countDefaultPlaylistTracks('old'), 500);
+  assert.equal(reopened.countDefaultPlaylistTracks('old', original.id), 3);
+  reopened.deleteDefaultPlaylist('old', original.id);
+  assert.equal(reopened.listDefaultPlaylistTracks('old', original.id).length, 0);
+  assert.throws(() => reopened.deleteDefaultPlaylist('old', second.id));
+  reopened.close();
+});
+
+test('AppDatabase supports default playlist CRUD, deduplication, reordering, and settings', () => {
+  const db = new AppDatabase(':memory:');
   const guildId = 'guild-db-1';
 
   try {
@@ -141,7 +192,6 @@ test('AppDatabase supports default playlist CRUD, deduplication, reordering, and
     assert.equal(db.countDefaultPlaylistTracks(guildId), 0);
   } finally {
     db.close();
-    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -217,6 +267,15 @@ test('GuildPlayer plays default playlist when idle, honors interrupt/stop settin
   try {
     attachMockVoiceConnection(player, 2);
 
+    db.updateGuildSettings(guildId, { defaultPlaylistEnabled: false });
+    const disabledTarget = db.createDefaultPlaylist(guildId, '停用中');
+    db.addDefaultPlaylistTracks(guildId, [makeDefaultTrackInput(5)], disabledTarget.id);
+    const initialId = db.activeDefaultPlaylistId(guildId);
+    player.selectDefaultPlaylist(disabledTarget.id);
+    assert.equal(player.getCurrentTrack(), null);
+    player.selectDefaultPlaylist(initialId);
+    db.updateGuildSettings(guildId, { defaultPlaylistEnabled: true });
+
     // 1. Play next with empty queue -> automatically picks from default playlist
     await player.playNext();
     let snap = player.getSnapshot();
@@ -227,6 +286,28 @@ test('GuildPlayer plays default playlist when idle, honors interrupt/stop settin
     // Persisted queue must NOT store default playlist track as user currentTrack
     const persisted = db.loadGuildQueue(guildId);
     assert.equal(persisted?.currentTrack, null);
+
+    const original = snap.activeDefaultPlaylistId;
+    const alternate = db.createDefaultPlaylist(guildId, '其他');
+    db.addDefaultPlaylistTracks(guildId, [makeDefaultTrackInput(3), makeDefaultTrackInput(4)], alternate.id);
+    assert.equal(player.pause({ immediate: true }), true);
+    assert.equal(player.selectDefaultPlaylist(alternate.id), true);
+    assert.equal(player.getSnapshot().status, 'paused');
+    assert.equal(player.getSnapshot().currentTrack?.title, 'Default Song 1');
+    assert.equal(player.getSnapshot().activeDefaultPlaylistName, '其他');
+    assert.equal(player.getProtectedTrackKeys().includes('yt_def_2'), false);
+    player.resume();
+    player.setLoopMode('track');
+    await (player as any).handleTrackFinished();
+    assert.equal(player.getSnapshot().currentTrack?.title, 'Default Song 3');
+    assert.equal(player.getSnapshot().loopMode, 'track');
+    player.setLoopMode('off');
+    assert.equal(player.selectDefaultPlaylist(alternate.id), false);
+    await player.playNext();
+    assert.equal(player.getSnapshot().currentTrack?.title, 'Default Song 4');
+    player.selectDefaultPlaylist(original);
+    await player.playNext();
+    assert.equal(player.getSnapshot().currentTrack?.title, 'Default Song 1');
 
     // 2. With interruptOnRequest = true, enqueuing a user track interrupts the default track immediately
     player.enqueue([makeUserTrack(1)]);
@@ -250,9 +331,15 @@ test('GuildPlayer plays default playlist when idle, honors interrupt/stop settin
     assert.equal(snap.queue.length, 1);
     assert.equal(snap.queue[0].title, 'User Song 2');
 
-    // Next track plays the queued user song
+    player.selectDefaultPlaylist(alternate.id);
+    assert.equal(player.getSnapshot().currentTrack?.title, 'Default Song 2');
+    assert.equal(player.getQueue()[0]?.title, 'User Song 2');
     await player.playNext();
     assert.equal(player.getSnapshot().currentTrack?.title, 'User Song 2');
+    player.selectDefaultPlaylist(original);
+    assert.equal(player.getSnapshot().currentTrack?.title, 'User Song 2');
+    await player.playNext();
+    assert.equal(player.getSnapshot().currentTrack?.title, 'Default Song 1');
 
     // 5. disconnect(false) while playing default playlist must NOT push default track into user queue
     await player.playNext();
@@ -269,6 +356,11 @@ test('GuildPlayer plays default playlist when idle, honors interrupt/stop settin
     assert.equal(snap.status, 'idle');
     assert.equal(snap.currentTrack, null);
     assert.equal(snap.defaultPlaylistSuppressed, true);
+
+    player.selectDefaultPlaylist(alternate.id);
+    assert.equal(player.getSnapshot().defaultPlaylistSuppressed, true);
+    assert.equal(player.getCurrentTrack(), null);
+    player.selectDefaultPlaylist(original);
 
     // playNext while suppressed stays idle
     await player.playNext();
@@ -521,7 +613,7 @@ test('Uncached user tracks and uncached next tracks are NOT skipped back to defa
   }
 });
 
-test('Auto-crossfade aborts stale pre-resolved default track if user enqueues a track while resolving', async () => {
+test('Auto-crossfade discards stale candidates after playlist switches or user requests', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-muse-xfade-race-'));
   const db = new AppDatabase(path.join(root, 'test.sqlite'));
   db.updateGlobalSettings({ cacheEnabled: false });
@@ -599,13 +691,26 @@ test('Auto-crossfade aborts stale pre-resolved default track if user enqueues a 
     const deckId = anyPlayer.activeDeckId!;
     assert.ok(deckId !== null);
 
+    // Even when both playlists share the next track key, reject the old resolved input.
+    const original = db.activeDefaultPlaylistId(guildId);
+    const other = db.createDefaultPlaylist(guildId, '跨歌單測試');
+    db.addDefaultPlaylistTracks(guildId, [makeDefaultTrackInput(2)], other.id);
+    onResolvingDefault2 = () => { player.selectDefaultPlaylist(other.id); };
+    await anyPlayer.beginAutoCrossfade(deckId, 1.0);
+    assert.equal(player.getCurrentTrack()?.trackKey, 'yt_def_1');
+    assert.equal(spawnedByTrackKey.length, 1);
+    player.selectDefaultPlaylist(original);
+    // Start a fresh sequential cycle after switching back.
+    await player.playNext();
+    assert.equal(player.getCurrentTrack()?.trackKey, 'yt_def_1');
+
     // While auto-crossfade is resolving Default Song 2, user enqueues User Song 1 (with interrupt = false)
     const userTrack = makeUserTrack(1);
     onResolvingDefault2 = () => {
       player.enqueue([userTrack]);
     };
 
-    await anyPlayer.beginAutoCrossfade(deckId, 1.0);
+    await anyPlayer.beginAutoCrossfade(anyPlayer.activeDeckId!, 1.0);
 
     // Must NOT have committed Default Song 2 audio or consumed User Song 1 with mismatched audio
     assert.equal(player.getSnapshot().currentTrack?.trackKey, 'yt_def_1');

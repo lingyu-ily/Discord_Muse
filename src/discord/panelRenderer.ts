@@ -2,6 +2,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  escapeMarkdown,
   ContainerBuilder,
   SectionBuilder,
   ThumbnailBuilder,
@@ -130,7 +131,7 @@ export function renderPlayerPanel(
       createTextDisplay(
         [
           '**🎛️ 播放參數**',
-          `音量：**${snap.volume}%**　｜　循環：**${LOOP_LABELS[snap.loopMode]}**　｜　預設清單：**${defaultSummary}**`,
+          `音量：**${snap.volume}%**　｜　循環：**${LOOP_LABELS[snap.loopMode]}**　｜　預設清單：**${escapeMarkdown(snap.activeDefaultPlaylistName)} • ${defaultSummary}**`,
         ].join('\n'),
       ),
     )

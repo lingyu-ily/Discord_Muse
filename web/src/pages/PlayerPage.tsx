@@ -751,7 +751,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
             <div>待播佇列目前為空。在上方輸入欄貼上連結即可新增音樂！</div>
             {state?.defaultPlaylistEnabled && state.defaultPlaylistCount > 0 && (
               <div className="text-xs text-violet-300/80">
-                📻 預設播放清單已啟用（{state.defaultPlaylistCount} 首 •{' '}
+                📻 預設歌單「{state.activeDefaultPlaylistName}」已啟用（{state.defaultPlaylistCount} 首 •{' '}
                 {state.defaultPlaylistMode === 'sequential' ? '依序循環' : '隨機播放'}）
                 {state.defaultPlaylistSuppressed
                   ? ' — 目前因手動停止待機中，按播放即可恢復'
