@@ -974,7 +974,7 @@ export class GuildPlayer extends EventEmitter {
         };
       }
       try {
-        const spotifyStream = await this.spotifyPlayback.startTrackForGuild(
+        const spotifyStream = this.spotifyPlayback.prepareTrackForGuild(
           this.guildId,
           track.url,
           seekSec,
@@ -1179,6 +1179,18 @@ export class GuildPlayer extends EventEmitter {
 
     if (gen !== this.playGeneration) return;
     this.attachResolvedTrackToMixer(track, result.data, this.seekOffsetSec, options);
+
+    // For live Spotify tracks, trigger go-librespot /player/play AFTER FFmpeg & PcmMixer are draining the FIFO
+    if (result.data.spotifyStream?.startPlayback) {
+      try {
+        await result.data.spotifyStream.startPlayback();
+      } catch (err) {
+        if (gen !== this.playGeneration) return;
+        this.mixer?.clearAllDecks();
+        this.activeDeckId = null;
+        await this.handleTrackResolveFailure(track, gen, (err as Error).message);
+      }
+    }
   }
 
   private async handleTrackResolveFailure(

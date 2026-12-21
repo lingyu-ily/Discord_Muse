@@ -1,6 +1,7 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import type { AppDatabase } from '../db/repositories.js';
@@ -75,7 +76,7 @@ export function buildGoLibrespotConfigYaml(params: {
     `audio_backend: "pipe"`,
     `audio_output_pipe: ${esc(params.fifoPath)}`,
     `audio_output_pipe_format: "s16le"`,
-    `audio_output_pipe_wait_for_reader: true`,
+    `audio_output_pipe_wait_for_reader: false`,
     `zeroconf_enabled: true`,
     `cache:`,
     `  enabled: ${params.cacheEnabled ? 'true' : 'false'}`,
@@ -122,8 +123,8 @@ export class SpotifyPcmBridge {
     this.clearSource();
     this.source = stream;
     stream.on('data', this.onDataBound);
-    stream.on('error', () => {
-      // handled by daemon supervision
+    stream.on('error', (err) => {
+      console.warn('[SpotifyPcmBridge] FIFO 串流讀取錯誤:', (err as Error).message);
     });
   }
 
@@ -209,8 +210,9 @@ export class GoLibrespotManager extends EventEmitter {
   private readonly credentialsPath: string;
 
   private proc: ChildProcess | null = null;
-  private fifoFd: number | null = null;
+  private fifoSocket: net.Socket | null = null;
   private stopping = false;
+  private fatalAuthError: string | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -321,12 +323,23 @@ export class GoLibrespotManager extends EventEmitter {
         }
       }
 
-      // Open O_RDWR on Unix FIFO so the read end never hits premature EOF or blocks startup
+      // Open O_RDWR | O_NONBLOCK and wrap in net.Socket (libuv uv_pipe_t / epoll)
+      // so empty FIFO never triggers EAGAIN crashes like fs.createReadStream, and EOF never fires when writer pauses
       const flags = fs.constants.O_RDWR | fs.constants.O_NONBLOCK;
       this.closeFifoReader();
-      this.fifoFd = fs.openSync(this.fifoPath, flags);
-      const stream = fs.createReadStream('', { fd: this.fifoFd, autoClose: false });
-      this.pcmBridge.setSource(stream);
+      const fd = fs.openSync(this.fifoPath, flags);
+      try {
+        const socket = new net.Socket({ fd, readable: true, writable: false });
+        this.fifoSocket = socket;
+        this.pcmBridge.setSource(socket);
+      } catch (socketErr) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+        throw socketErr;
+      }
     } catch (err) {
       throw new Error(`無法建立或開啟 Spotify FIFO 管線 (${this.fifoPath})：${(err as Error).message}`);
     }
@@ -334,13 +347,15 @@ export class GoLibrespotManager extends EventEmitter {
 
   private closeFifoReader(): void {
     this.pcmBridge.clearSource();
-    if (this.fifoFd !== null) {
+    if (this.fifoSocket) {
       try {
-        fs.closeSync(this.fifoFd);
+        if (!this.fifoSocket.destroyed) {
+          this.fifoSocket.destroy();
+        }
       } catch {
         // ignore
       }
-      this.fifoFd = null;
+      this.fifoSocket = null;
     }
   }
 
@@ -361,6 +376,7 @@ export class GoLibrespotManager extends EventEmitter {
     }
 
     this.stopping = false;
+    this.fatalAuthError = null;
     this.state = 'starting';
     this.lastError = null;
     this.pairingUrl = null;
@@ -382,6 +398,16 @@ export class GoLibrespotManager extends EventEmitter {
         for (const rawLine of text.split(/\r?\n/)) {
           const line = rawLine.trim();
           if (!line) continue;
+          if (/TravelRestriction/i.test(line)) {
+            this.fatalAuthError =
+              'Spotify 拒絕登入（TravelRestriction）：請確認配對的帳號為 Spotify Premium，且伺服器對外 IP 位於 Spotify 支援地區。';
+          } else if (/PremiumAccountRequired/i.test(line)) {
+            this.fatalAuthError =
+              'Spotify 拒絕登入（PremiumAccountRequired）：直連播放僅支援 Spotify Premium 帳號，請清除憑證後改用 Premium 帳號登入。';
+          } else if (/BadCredentials|INVALID_CREDENTIALS/i.test(line)) {
+            this.fatalAuthError =
+              'Spotify 登入憑證無效或已過期，請點擊「清除憑證重登」重新完成裝置授權。';
+          }
           const parsed = parseDeviceAuthLogLine(line);
           if (parsed) {
             if (parsed.pairingUrl) this.pairingUrl = parsed.pairingUrl;
@@ -391,7 +417,7 @@ export class GoLibrespotManager extends EventEmitter {
               this.emitStatus();
             }
             console.log(`[Spotify Auth] ${line}`);
-          } else if (/error|fatal|failed/i.test(line)) {
+          } else if (/error|fatal|failed|warning/i.test(line)) {
             console.warn(`[go-librespot] ${line}`);
           }
         }
@@ -414,6 +440,13 @@ export class GoLibrespotManager extends EventEmitter {
         if (this.stopping) return;
 
         this.state = 'error';
+        if (this.fatalAuthError) {
+          this.lastError = this.fatalAuthError;
+          this.emitStatus();
+          console.warn(`[go-librespot] ${this.lastError}（已停止自動重試，請修正後點擊重啟引擎或清除憑證重登）`);
+          return;
+        }
+
         this.lastError = `go-librespot 意外中止 (code=${code ?? 'null'}, signal=${signal ?? 'none'})，將在 5 秒後嘗試重啟。`;
         this.emitStatus();
         console.warn(`[go-librespot] ${this.lastError}`);

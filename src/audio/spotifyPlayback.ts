@@ -10,6 +10,7 @@ import { toSpotifyUri } from './playlistUrl.js';
 export interface SpotifyLiveStreamHandle {
   stream: Readable;
   cleanup: () => void;
+  startPlayback?: () => Promise<void>;
 }
 
 export interface ConnectCastTrackUpdate {
@@ -117,7 +118,7 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
 
   private createAttachedPassThrough(): PassThrough {
     this.teardownActiveStream(false);
-    const pt = new PassThrough({ highWaterMark: 16 * 1024 });
+    const pt = new PassThrough({ highWaterMark: 256 * 1024 });
     this.activePassThrough = pt;
     this.deps.pcmBridge.attachSink(pt);
     return pt;
@@ -141,11 +142,15 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
 
   // ==================== Mode A: Integrated Queue Playback ====================
 
-  async startTrackForGuild(
+  /**
+   * Acquires the Spotify lease and attaches the PCM PassThrough BEFORE sending `/player/play`,
+   * so downstream FFmpeg + PcmMixer can begin draining the FIFO before go-librespot starts writing.
+   */
+  prepareTrackForGuild(
     guildId: string,
     trackUrlOrUri: string,
     seekSec = 0,
-  ): Promise<SpotifyLiveStreamHandle> {
+  ): SpotifyLiveStreamHandle {
     this.assertReadyAndAllowed(guildId);
 
     const uri = toSpotifyUri(trackUrlOrUri);
@@ -153,7 +158,6 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
       throw new Error(`無法辨識 Spotify 曲目 URI：${trackUrlOrUri}`);
     }
 
-    // If same guild was in connect_cast mode, transition cleanly to queue_track
     if (this.activeMode === 'connect_cast' && this.activeGuildId === guildId) {
       this.emit('connectUnbound', { guildId });
     }
@@ -164,19 +168,6 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
 
     const pt = this.createAttachedPassThrough();
 
-    try {
-      await this.deps.client.play({ uri, paused: false });
-      if (seekSec > 0) {
-        await this.deps.client.seek(Math.floor(seekSec * 1000));
-      }
-    } catch (err) {
-      if (this.queueSessionId === sessionId) {
-        this.teardownActiveStream(false);
-        this.setLease(null, 'idle');
-      }
-      throw new Error(`Spotify 直連起播失敗：${(err as Error).message}`);
-    }
-
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
@@ -184,13 +175,42 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
       if (this.activePassThrough === pt) {
         this.teardownActiveStream(false);
       }
-      if (this.activeGuildId === guildId && this.activeMode === 'queue_track' && this.queueSessionId === sessionId) {
+      if (
+        this.activeGuildId === guildId &&
+        this.activeMode === 'queue_track' &&
+        this.queueSessionId === sessionId
+      ) {
         this.setLease(null, 'idle');
         void this.deps.client.pause().catch(() => undefined);
       }
     };
 
-    return { stream: pt, cleanup };
+    const startPlayback = async () => {
+      try {
+        await this.deps.client.play({ uri, paused: false });
+        if (seekSec > 0 && !cleaned && this.queueSessionId === sessionId) {
+          await this.deps.client.seek(Math.floor(seekSec * 1000));
+        }
+      } catch (err) {
+        if (this.queueSessionId === sessionId) {
+          this.teardownActiveStream(false);
+          this.setLease(null, 'idle');
+        }
+        throw new Error(`Spotify 直連起播失敗：${(err as Error).message}`);
+      }
+    };
+
+    return { stream: pt, cleanup, startPlayback };
+  }
+
+  async startTrackForGuild(
+    guildId: string,
+    trackUrlOrUri: string,
+    seekSec = 0,
+  ): Promise<SpotifyLiveStreamHandle> {
+    const handle = this.prepareTrackForGuild(guildId, trackUrlOrUri, seekSec);
+    await handle.startPlayback?.();
+    return handle;
   }
 
   async pauseForGuild(guildId: string): Promise<void> {

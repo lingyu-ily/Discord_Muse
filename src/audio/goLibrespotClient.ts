@@ -145,10 +145,14 @@ export class GoLibrespotClient extends EventEmitter {
     if (params.skipToUri) {
       body.skip_to_uri = params.skipToUri;
     }
-    await this.requestJson('/player/play', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
+    await this.requestJson(
+      '/player/play',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      25_000,
+    );
   }
 
   async pause(): Promise<void> {
