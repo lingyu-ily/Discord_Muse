@@ -13,6 +13,7 @@ import {
   SpotifyPcmBridge,
   buildGoLibrespotConfigYaml,
   parseDeviceAuthLogLine,
+  parseTrackLoadErrorLogLine,
 } from '../src/audio/goLibrespotManager.js';
 import { PlayerManager } from '../src/audio/playerManager.js';
 import {
@@ -315,9 +316,17 @@ test('go-librespot YAML config generator, device_auth log parser, and REST clien
     cacheDir: '/app/data/spotify-cache',
   });
   assert.ok(yaml.includes('audio_backend: "pipe"'));
+  assert.ok(yaml.includes('disable_autoplay: true'));
   assert.ok(yaml.includes('dir: "/app/data/spotify-cache"'));
   assert.ok(yaml.includes('size_limit: "1024MB"'));
   assert.ok(yaml.includes('search:\n  enabled: true'));
+
+  const trackErr = parseTrackLoadErrorLogLine(
+    'level=warning msg="skipping track: Spotify refused the audio key (code 2) for this playback context: spotify:track:5T33mYFJkVLsY2OzL6yTCt"',
+  );
+  assert.ok(trackErr);
+  assert.equal(trackErr.uri, 'spotify:track:5T33mYFJkVLsY2OzL6yTCt');
+  assert.equal(trackErr.code, 2);
 
   const parsed = parseDeviceAuthLogLine(
     'Please visit https://accounts.spotify.com/pair and enter code: AB12-CD34',
@@ -421,11 +430,18 @@ test('SpotifyPcmBridge forwards PCM with safe drain when detached, and Coordinat
     },
   });
 
+  const trackErrorBus = new EventEmitter();
   const coordinator = new SpotifyPlaybackCoordinator({
     db,
     client: fakeClient,
     pcmBridge: bridge,
     isReady: () => true,
+    minPlaySpacingMs: 0,
+    code2RetryDelayMs: 20,
+    subscribeTrackLoadErrors: (listener) => {
+      trackErrorBus.on('err', listener);
+      return () => trackErrorBus.off('err', listener);
+    },
   });
 
   try {
@@ -464,6 +480,34 @@ test('SpotifyPcmBridge forwards PCM with safe drain when detached, and Coordinat
     assert.equal(streamEnded, true);
     handleA.cleanup();
     assert.equal(coordinator.getActiveGuildId(), null);
+
+    // Code 2 refusal retries once after short backoff, then ends stream cleanly on second refusal
+    const handleRetry = await coordinator.startTrackForGuild(
+      'guild-A',
+      'https://open.spotify.com/track/5T33mYFJkVLsY2OzL6yTCt',
+    );
+    let retryEnded = false;
+    handleRetry.stream.on('end', () => {
+      retryEnded = true;
+    });
+    handleRetry.stream.resume();
+    const playsBefore = fakeClient.playedUris.length;
+    trackErrorBus.emit('err', {
+      uri: 'spotify:track:5T33mYFJkVLsY2OzL6yTCt',
+      code: 2,
+      message: 'code 2',
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(fakeClient.playedUris.length, playsBefore + 1);
+    assert.equal(retryEnded, false);
+    trackErrorBus.emit('err', {
+      uri: 'spotify:track:5T33mYFJkVLsY2OzL6yTCt',
+      code: 2,
+      message: 'code 2',
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(retryEnded, true);
+    handleRetry.cleanup();
 
     // Guild B binds Connect Cast mode and receives live metadata + forwards next/prev
     let connectTrackTitle = '';

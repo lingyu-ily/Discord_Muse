@@ -49,6 +49,35 @@ export function parseDeviceAuthLogLine(line: string): ParsedDeviceAuthInfo | nul
   };
 }
 
+export interface ParsedTrackLoadError {
+  uri: string;
+  code: number | null;
+  message: string;
+}
+
+/**
+ * Extracts per-track audio key refusal / unplayable warnings from go-librespot logs.
+ */
+export function parseTrackLoadErrorLogLine(line: string): ParsedTrackLoadError | null {
+  const clean = line.replace(/\x1b\[[0-9;]*m/g, '').trim();
+  if (!clean) return null;
+  if (!/(?:skipping track|current track unplayable|failed load)/i.test(clean)) {
+    return null;
+  }
+  const uriMatch = clean.match(/spotify:(?:track|episode):[A-Za-z0-9]{22}/i);
+  if (!uriMatch) return null;
+  const codeMatch = clean.match(/(?:aes key with code|audio key \(code)\s*(\d+)/i);
+  const code = codeMatch ? Number.parseInt(codeMatch[1], 10) : null;
+  return {
+    uri: uriMatch[0],
+    code: Number.isFinite(code) ? code : null,
+    message:
+      code !== null
+        ? `Spotify 拒絕提供此曲目的音訊金鑰 (code ${code})`
+        : 'Spotify 無法載入此曲目',
+  };
+}
+
 /**
  * Generates YAML config for `go-librespot` using dedicated Spotify cache directory & FIFO pipe output.
  */
@@ -73,6 +102,7 @@ export function buildGoLibrespotConfigYaml(params: {
     `device_name: ${esc(params.deviceName)}`,
     `device_type: "speaker"`,
     `bitrate: ${params.bitrate}`,
+    `disable_autoplay: true`,
     `audio_backend: "pipe"`,
     `audio_output_pipe: ${esc(params.fifoPath)}`,
     `audio_output_pipe_format: "s16le"`,
@@ -407,6 +437,10 @@ export class GoLibrespotManager extends EventEmitter {
           } else if (/BadCredentials|INVALID_CREDENTIALS/i.test(line)) {
             this.fatalAuthError =
               'Spotify 登入憑證無效或已過期，請點擊「清除憑證重登」重新完成裝置授權。';
+          }
+          const trackErr = parseTrackLoadErrorLogLine(line);
+          if (trackErr) {
+            this.emit('trackLoadError', trackErr);
           }
           const parsed = parseDeviceAuthLogLine(line);
           if (parsed) {

@@ -4,7 +4,11 @@ import { PassThrough, type Readable } from 'node:stream';
 import type { AppDatabase } from '../db/repositories.js';
 import type { SpotifyPlaybackMode, Track } from '../types/music.js';
 import type { GoLibrespotClient, GoLibrespotEvent } from './goLibrespotClient.js';
-import type { GoLibrespotManager, SpotifyPcmBridge } from './goLibrespotManager.js';
+import type {
+  GoLibrespotManager,
+  ParsedTrackLoadError,
+  SpotifyPcmBridge,
+} from './goLibrespotManager.js';
 import { toSpotifyUri } from './playlistUrl.js';
 
 export interface SpotifyLiveStreamHandle {
@@ -29,6 +33,9 @@ export interface SpotifyCoordinatorDeps {
   isReady: () => boolean;
   setSessionMeta?: (guildId: string | null, mode: SpotifyPlaybackMode) => void;
   getAutoAttachCandidateGuildId?: () => string | null;
+  subscribeTrackLoadErrors?: (listener: (err: ParsedTrackLoadError) => void) => () => void;
+  minPlaySpacingMs?: number;
+  code2RetryDelayMs?: number;
 }
 
 /**
@@ -41,15 +48,28 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
   private activeGuildId: string | null = null;
   private activeMode: SpotifyPlaybackMode = 'idle';
   private activeTrackUri: string | null = null;
+  private activeTrackStarted = false;
+  private activeTrackRetried = false;
   private activePassThrough: PassThrough | null = null;
   private queueSessionId = 0;
+  private lastPlaySentAt = 0;
+  private cooldownUntil = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
+  private readonly minPlaySpacingMs: number;
+  private readonly code2RetryDelayMs: number;
   private readonly onDaemonEventBound: (evt: GoLibrespotEvent) => void;
+  private readonly unsubscribeTrackErrors: (() => void) | null;
 
   constructor(private readonly deps: SpotifyCoordinatorDeps) {
     super();
+    this.minPlaySpacingMs = deps.minPlaySpacingMs ?? 450;
+    this.code2RetryDelayMs = deps.code2RetryDelayMs ?? 2_500;
     this.onDaemonEventBound = (evt) => this.handleDaemonEvent(evt);
     this.deps.client.on('event', this.onDaemonEventBound);
+    this.unsubscribeTrackErrors = deps.subscribeTrackLoadErrors
+      ? deps.subscribeTrackLoadErrors((err) => this.handleTrackLoadError(err))
+      : null;
   }
 
   static fromManager(
@@ -64,11 +84,20 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
       isReady: () => manager.isReady(),
       setSessionMeta: (guildId, mode) => manager.setActiveSessionMeta(guildId, mode),
       getAutoAttachCandidateGuildId,
+      subscribeTrackLoadErrors: (listener) => {
+        manager.on('trackLoadError', listener);
+        return () => manager.off('trackLoadError', listener);
+      },
     });
   }
 
   dispose(): void {
     this.deps.client.off('event', this.onDaemonEventBound);
+    this.unsubscribeTrackErrors?.();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     this.teardownActiveStream(false);
     this.setLease(null, 'idle');
   }
@@ -94,6 +123,12 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
     this.activeMode = mode;
     if (mode !== 'queue_track') {
       this.activeTrackUri = null;
+      this.activeTrackStarted = false;
+      this.activeTrackRetried = false;
+      if (this.retryTimer) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+      }
     }
     this.deps.setSessionMeta?.(guildId, mode);
     this.emit('leaseChange', { guildId, mode });
@@ -163,8 +198,14 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
     }
 
     const sessionId = ++this.queueSessionId;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     this.setLease(guildId, 'queue_track');
     this.activeTrackUri = uri;
+    this.activeTrackStarted = false;
+    this.activeTrackRetried = false;
 
     const pt = this.createAttachedPassThrough();
 
@@ -172,6 +213,10 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
+      if (this.retryTimer && this.queueSessionId === sessionId) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+      }
       if (this.activePassThrough === pt) {
         this.teardownActiveStream(false);
       }
@@ -186,6 +231,14 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
     };
 
     const startPlayback = async () => {
+      const now = Date.now();
+      const waitUntil = Math.max(this.lastPlaySentAt + this.minPlaySpacingMs, this.cooldownUntil);
+      if (waitUntil > now) {
+        await new Promise((r) => setTimeout(r, waitUntil - now));
+      }
+      if (cleaned || this.queueSessionId !== sessionId) return;
+
+      this.lastPlaySentAt = Date.now();
       try {
         await this.deps.client.play({ uri, paused: false });
         if (seekSec > 0 && !cleaned && this.queueSessionId === sessionId) {
@@ -354,7 +407,18 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
 
     if (this.activeMode === 'queue_track' && this.activeGuildId) {
       const evtUri = typeof data.uri === 'string' ? data.uri : null;
-      if (evt.type === 'not_playing' || evt.type === 'stopped') {
+      if (
+        (evt.type === 'will_play' || evt.type === 'playing' || evt.type === 'metadata') &&
+        evtUri
+      ) {
+        if (evtUri === this.activeTrackUri) {
+          this.activeTrackStarted = true;
+        } else if (this.activeTrackStarted) {
+          // go-librespot moved away from our active track to another context track -> end current stream cleanly
+          this.teardownActiveStream(true);
+          void this.deps.client.pause().catch(() => undefined);
+        }
+      } else if (evt.type === 'not_playing' || evt.type === 'stopped') {
         if (!evtUri || !this.activeTrackUri || evtUri === this.activeTrackUri) {
           this.teardownActiveStream(true);
         }
@@ -394,5 +458,43 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
         this.emit('connectStopped', { guildId });
       }
     }
+  }
+
+  private handleTrackLoadError(err: ParsedTrackLoadError): void {
+    if (err.code === 2) {
+      this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + this.code2RetryDelayMs);
+    }
+
+    if (this.activeMode !== 'queue_track' || !this.activeGuildId || !this.activeTrackUri) {
+      return;
+    }
+    if (err.uri.toLowerCase() !== this.activeTrackUri.toLowerCase()) {
+      return;
+    }
+
+    const sessionId = this.queueSessionId;
+    const targetUri = this.activeTrackUri;
+
+    // On transient Spotify audio-key rate-limit (code 2), retry once after short backoff
+    if (err.code === 2 && !this.activeTrackRetried && !this.activeTrackStarted) {
+      this.activeTrackRetried = true;
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (this.queueSessionId !== sessionId || this.activeMode !== 'queue_track') return;
+        this.lastPlaySentAt = Date.now();
+        void this.deps.client.play({ uri: targetUri, paused: false }).catch(() => {
+          if (this.queueSessionId === sessionId) {
+            this.teardownActiveStream(true);
+          }
+        });
+      }, this.code2RetryDelayMs);
+      this.retryTimer.unref?.();
+      return;
+    }
+
+    // Already retried or non-retryable refusal -> end active stream gracefully so GuildPlayer advances to next track
+    this.emit('queuePlaybackError', { guildId: this.activeGuildId, error: err.message });
+    this.teardownActiveStream(true);
   }
 }
