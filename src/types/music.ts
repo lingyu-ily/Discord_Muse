@@ -37,6 +37,11 @@ export interface SpotifyCacheEntryInfo {
   relativePath: string;
   fileSizeBytes: number;
   modifiedAt: number;
+  trackKey?: string | null;
+  title?: string | null;
+  author?: string | null;
+  durationSec?: number | null;
+  url?: string | null;
 }
 
 export interface SpotifyCacheStats {

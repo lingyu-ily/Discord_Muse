@@ -417,6 +417,74 @@ export class AppDatabase {
     return Number(row.total ?? 0);
   }
 
+  // ==================== Separate Spotify Cache Metadata ====================
+
+  upsertSpotifyCacheMeta(meta: {
+    relativePath: string;
+    trackKey: string | null;
+    title: string | null;
+    author: string | null;
+    durationSec: number;
+    url: string | null;
+    updatedAt?: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO spotify_cache_metadata (
+          relative_path, track_key, title, author, duration_sec, url, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(relative_path) DO UPDATE SET
+          track_key = COALESCE(excluded.track_key, spotify_cache_metadata.track_key),
+          title = COALESCE(excluded.title, spotify_cache_metadata.title),
+          author = COALESCE(excluded.author, spotify_cache_metadata.author),
+          duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE spotify_cache_metadata.duration_sec END,
+          url = COALESCE(excluded.url, spotify_cache_metadata.url),
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        meta.relativePath,
+        meta.trackKey,
+        meta.title,
+        meta.author,
+        Math.max(0, Math.floor(meta.durationSec)),
+        meta.url,
+        meta.updatedAt ?? Date.now(),
+      );
+  }
+
+  listSpotifyCacheMeta(): Map<
+    string,
+    { trackKey: string | null; title: string | null; author: string | null; durationSec: number; url: string | null }
+  > {
+    const rows = this.db
+      .prepare('SELECT * FROM spotify_cache_metadata')
+      .all() as Record<string, unknown>[];
+    const map = new Map<
+      string,
+      { trackKey: string | null; title: string | null; author: string | null; durationSec: number; url: string | null }
+    >();
+    for (const r of rows) {
+      map.set(String(r.relative_path), {
+        trackKey: r.track_key ? String(r.track_key) : null,
+        title: r.title ? String(r.title) : null,
+        author: r.author ? String(r.author) : null,
+        durationSec: Number(r.duration_sec ?? 0),
+        url: r.url ? String(r.url) : null,
+      });
+    }
+    return map;
+  }
+
+  deleteSpotifyCacheMeta(relativePath: string): void {
+    this.db
+      .prepare('DELETE FROM spotify_cache_metadata WHERE relative_path = ?')
+      .run(relativePath);
+  }
+
+  clearSpotifyCacheMeta(): void {
+    this.db.prepare('DELETE FROM spotify_cache_metadata').run();
+  }
+
   // ==================== Action Logs ====================
 
   insertActionLog(entry: Omit<ActionLogEntry, 'id'>): ActionLogEntry {

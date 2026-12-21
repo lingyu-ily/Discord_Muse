@@ -74,6 +74,11 @@ async function main(): Promise<void> {
   const cache = new CacheManager(db, config.cacheDir, ytdlp, binaries);
   const players = new PlayerManager(db, cache, ytdlp, binaries, spotifyPlayback);
   playersRef = players;
+  players.on('stateUpdate', (snap) => {
+    if (snap.currentTrack && snap.currentTrack.source.toLowerCase() === 'spotify') {
+      spotifyCache.observePlayingTrack(snap.currentTrack);
+    }
+  });
   const actionLogs = new ActionLogService(db);
   const panelManager = new ControlPanelManager(db, players);
   const presenceManager = new PresenceManager(db, players);
@@ -122,6 +127,7 @@ async function main(): Promise<void> {
     try {
       players.shutdownAll();
       spotifyPlayback.dispose();
+      spotifyCache.dispose();
       await spotifyManager.stop();
       await web.stop();
       await bot.stop();

@@ -160,6 +160,35 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
     }
   };
 
+  const handleRefreshSpotify = async () => {
+    setSpotifyBusy(true);
+    try {
+      const [spSt, spCache] = await Promise.all([
+        apiRequest<SpotifyDaemonStatus>('/api/spotify/status'),
+        apiRequest<SpotifyCacheStats>('/api/spotify/cache'),
+      ]);
+      setSpotifyStatus(spSt);
+      setSpotifyCache(spCache);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setSpotifyBusy(false);
+    }
+  };
+
+  const handleDeleteSpotifyCacheItem = async (relativePath: string) => {
+    try {
+      const res = await apiRequest<{ stats: SpotifyCacheStats }>(
+        `/api/spotify/cache/file?path=${encodeURIComponent(relativePath)}`,
+        { method: 'DELETE' },
+      );
+      setSpotifyCache(res.stats);
+      onNotify('已刪除該筆 Spotify 快取檔案', 'success');
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
   const handlePrune = async () => {
     try {
       const res = await apiRequest<{ removedCount: number; freedFormatted: string; stats: CacheStats }>(
@@ -441,6 +470,15 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
             <button
               type="button"
               disabled={spotifyBusy}
+              onClick={() => void handleRefreshSpotify()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs text-slate-200 cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              重新整理
+            </button>
+            <button
+              type="button"
+              disabled={spotifyBusy}
               onClick={() => void handleRestartSpotify()}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs text-slate-200 cursor-pointer"
             >
@@ -580,6 +618,54 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
             />
           </div>
         </div>
+
+        {/* Spotify cached entries table */}
+        {spotifyCache && (
+          <div className="rounded-xl border border-slate-800 overflow-hidden">
+            <div className="max-h-80 overflow-y-auto divide-y divide-slate-800/70">
+              {spotifyCache.entries.length === 0 ? (
+                <div className="p-6 text-center text-sm text-slate-500">
+                  目前尚無任何 Spotify 快取檔案（播放 Spotify 曲目後將自動寫入 data/spotify-cache）
+                </div>
+              ) : (
+                spotifyCache.entries.map((entry) => (
+                  <div
+                    key={entry.relativePath}
+                    className="px-4 py-2.5 flex items-center gap-3 hover:bg-slate-800/40"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-slate-100 truncate">
+                          {entry.title || entry.relativePath}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 shrink-0">
+                          Spotify
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-400 truncate">
+                        {entry.author ? `${entry.author} • ` : ''}
+                        {entry.durationSec && entry.durationSec > 0
+                          ? `${formatDuration(entry.durationSec)} • `
+                          : ''}
+                        {formatBytes(entry.fileSizeBytes)} •{' '}
+                        {new Date(entry.modifiedAt).toLocaleString()}
+                        {entry.title ? ` • ${entry.relativePath}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteSpotifyCacheItem(entry.relativePath)}
+                      className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
+                      title="刪除此 Spotify 快取檔案"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

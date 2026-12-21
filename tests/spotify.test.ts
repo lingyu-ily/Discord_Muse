@@ -97,9 +97,10 @@ test('Spotify cache is stored and cleared completely separately from YouTube cac
     },
   };
 
+  const spCache = new SpotifyCacheService(db, spCacheDir);
+
   try {
     const ytCache = new CacheManager(db, ytCacheDir, fakeDownloader, null);
-    const spCache = new SpotifyCacheService(db, spCacheDir);
 
     // YouTube cache downloads YouTube track but skips Spotify track
     await ytCache.ensureCached({
@@ -121,7 +122,14 @@ test('Spotify cache is stored and cleared completely separately from YouTube cac
     assert.equal(spRes, null);
     assert.equal(ytDownloadCalled, 1);
 
-    // Seed encrypted cache files inside data/spotify-cache/
+    // Seed encrypted cache files inside data/spotify-cache/ and associate metadata with active track
+    spCache.observePlayingTrack({
+      trackKey: 'sp_4cOdK2wGLETKBW3PvgPWqT',
+      title: 'Spotify Song',
+      author: 'Spotify Artist',
+      durationSec: 213,
+      url: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
+    });
     fs.mkdirSync(path.join(spCacheDir, 'files'), { recursive: true });
     fs.writeFileSync(path.join(spCacheDir, 'files', 'chunk1.bin'), Buffer.alloc(8192, 9));
     fs.writeFileSync(path.join(spCacheDir, 'files', 'chunk2.bin'), Buffer.alloc(2048, 7));
@@ -131,11 +139,18 @@ test('Spotify cache is stored and cleared completely separately from YouTube cac
     assert.equal(spStats.maxBytes, 256 * 1024 * 1024);
     assert.equal(spStats.fileCount, 2);
     assert.equal(spStats.totalBytes, 10240);
+    assert.equal(spStats.entries[0].title, 'Spotify Song');
+    assert.equal(spStats.entries[0].author, 'Spotify Artist');
 
-    // Clearing Spotify cache does NOT remove YouTube cache
+    // Individual file delete works and rejects path traversal
+    assert.throws(() => spCache.deleteEntry('../cache/yt_abc12345678.opus'));
+    assert.equal(spCache.deleteEntry('files/chunk2.bin'), true);
+    assert.equal(spCache.getStats().fileCount, 1);
+
+    // Clearing remaining Spotify cache does NOT remove YouTube cache
     const cleared = await spCache.clearCache();
-    assert.equal(cleared.removedCount, 2);
-    assert.equal(cleared.freedBytes, 10240);
+    assert.equal(cleared.removedCount, 1);
+    assert.equal(cleared.freedBytes, 8192);
     assert.equal(spCache.getStats().fileCount, 0);
     assert.ok(ytCache.getCachedEntry('yt_abc12345678'), 'YouTube cache must remain intact');
 
@@ -148,6 +163,7 @@ test('Spotify cache is stored and cleared completely separately from YouTube cac
     assert.equal(updatedGlobal.spotifyCacheMaxSizeMb, 768);
     assert.equal(updatedGlobal.cacheMaxSizeMb, 512);
   } finally {
+    spCache.dispose();
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   }

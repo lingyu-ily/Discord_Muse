@@ -101,6 +101,16 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_cache_last_accessed ON cache_entries(last_accessed_at ASC);
 
+    CREATE TABLE IF NOT EXISTS spotify_cache_metadata (
+      relative_path TEXT PRIMARY KEY,
+      track_key TEXT,
+      title TEXT,
+      author TEXT,
+      duration_sec INTEGER NOT NULL DEFAULT 0,
+      url TEXT,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS action_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       guild_id TEXT NOT NULL,

@@ -1176,6 +1176,29 @@ export function createWebServer(deps: WebServerDeps) {
     }
   });
 
+  api.delete('/spotify/cache/file', (req, res) => {
+    if (!spotifyCache) {
+      res.status(400).json({ error: 'Spotify 快取服務未初始化。' });
+      return;
+    }
+    const rawPath =
+      typeof req.query.path === 'string'
+        ? req.query.path
+        : typeof req.body?.relativePath === 'string'
+          ? req.body.relativePath
+          : '';
+    if (!rawPath.trim()) {
+      res.status(400).json({ error: '請指定要刪除的 Spotify 快取檔案路徑。' });
+      return;
+    }
+    try {
+      const removed = spotifyCache.deleteEntry(rawPath);
+      res.json({ ok: removed, stats: spotifyCache.getStats() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   api.get('/cache', (_req, res) => {
     res.json(cache.getStats());
   });
