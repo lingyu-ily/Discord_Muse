@@ -60,6 +60,8 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
   );
   const [playlistModal, setPlaylistModal] = useState<PlaylistInspection | null>(null);
   const [searchResults, setSearchResults] = useState<PlaylistEntry[] | null>(null);
+  const [searchResultSource, setSearchResultSource] = useState<'youtube' | 'spotify'>('youtube');
+  const [searchSourcePref, setSearchSourcePref] = useState<'auto' | 'youtube' | 'spotify'>('auto');
   const [selectedQueueIds, setSelectedQueueIds] = useState<Set<string>>(new Set());
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -199,11 +201,11 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
     try {
       const res = await apiRequest<
         | { type: 'playlist'; playlist: PlaylistInspection }
-        | { type: 'search'; results: PlaylistEntry[] }
+        | { type: 'search'; results: PlaylistEntry[]; source?: 'youtube' | 'spotify' }
         | { type: 'track'; track: Track }
       >(`/api/guilds/${guild.id}/player/resolve`, {
         method: 'POST',
-        body: JSON.stringify({ query, mode }),
+        body: JSON.stringify({ query, mode, searchSource: searchSourcePref }),
       });
 
       if (res.type === 'playlist') {
@@ -213,6 +215,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
           setPlaylistModal(res.playlist);
         }
       } else if (res.type === 'search') {
+        setSearchResultSource(res.source ?? 'youtube');
         setSearchResults(res.results);
       } else if (res.type === 'track') {
         await enqueueEntries([res.track]);
@@ -222,6 +225,34 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
       onNotify((err as Error).message, 'error');
     } finally {
       setResolving(false);
+    }
+  };
+
+  const handleToggleSpotifyConnect = async () => {
+    if (!state) return;
+    try {
+      if (state.spotifyConnectActive) {
+        const res = await apiRequest<{ state: GuildPlayerSnapshot }>(
+          `/api/guilds/${guild.id}/spotify/disconnect`,
+          { method: 'POST' },
+        );
+        onStateChange(res.state);
+        onNotify('已關閉 Spotify Connect 投放模式', 'success');
+      } else {
+        const res = await apiRequest<{ state: GuildPlayerSnapshot }>(
+          `/api/guilds/${guild.id}/spotify/connect`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              voiceChannelId: state.voiceChannelId || selectedVoiceId || undefined,
+            }),
+          },
+        );
+        onStateChange(res.state);
+        onNotify('已開啟 Spotify Connect 投放模式！請於官方 Spotify App 選擇本裝置播放', 'success');
+      }
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
     }
   };
 
@@ -318,7 +349,13 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
                 type="text"
                 value={linkInput}
                 onChange={(e) => setLinkInput(e.target.value)}
-                placeholder="直接貼入音樂連結（支援 &list= 合輯選單）或輸入歌曲關鍵字..."
+                placeholder={
+                  state?.playbackSourceMode === 'spotify'
+                    ? '貼入 Spotify 單曲 / 專輯 / 歌單連結，或輸入歌名搜尋 Spotify...'
+                    : state?.playbackSourceMode === 'dual'
+                      ? '貼入 YouTube / Spotify 連結、歌單網址，或輸入歌曲關鍵字...'
+                      : '直接貼入 YouTube / 音樂連結（支援 &list= 合輯選單）或輸入歌曲關鍵字...'
+                }
                 className="w-full rounded-xl border border-slate-700/80 bg-slate-950/80 pl-10 pr-20 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25"
               />
               <button
@@ -341,6 +378,20 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
               />
               插播
             </label>
+
+            {state?.playbackSourceMode === 'dual' && (
+              <select
+                value={searchSourcePref}
+                onChange={(e) =>
+                  setSearchSourcePref(e.target.value as 'auto' | 'youtube' | 'spotify')
+                }
+                title="雙模式關鍵字搜尋來源"
+                className="rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-200"
+              >
+                <option value="auto">搜尋：YouTube</option>
+                <option value="spotify">搜尋：Spotify</option>
+              </select>
+            )}
 
             <button
               type="button"
@@ -384,7 +435,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
                   key={`${item.trackKey}-${item.index}`}
                   type="button"
                   onClick={() => {
-                    void enqueueEntries([item]).then(() => {
+                    void enqueueEntries([{ ...item, source: searchResultSource }]).then(() => {
                       setSearchResults(null);
                       setLinkInput('');
                     });
@@ -424,11 +475,31 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
             <div className="text-sm font-semibold text-white">
               {state?.voiceChannelId ? `已連線：${state.voiceChannelName}` : '尚未加入語音頻道'}
             </div>
-            <div className="text-xs text-slate-400 flex items-center gap-3 mt-0.5">
+            <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2.5 mt-0.5">
               <span className="inline-flex items-center gap-1">
                 <Users className="h-3.5 w-3.5" />
                 頻道真人數：{state?.humanCount ?? 0}
               </span>
+              <span
+                className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
+                  state?.playbackSourceMode === 'spotify'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : state?.playbackSourceMode === 'dual'
+                      ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                      : 'bg-slate-800 text-slate-300 border-slate-700'
+                }`}
+              >
+                {state?.playbackSourceMode === 'spotify'
+                  ? 'Spotify 模式'
+                  : state?.playbackSourceMode === 'dual'
+                    ? '雙模式'
+                    : 'YouTube 模式'}
+              </span>
+              {state?.spotifyConnectActive && (
+                <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                  🟢 Spotify Connect 投放中
+                </span>
+              )}
               {state?.pausedByEmptyChannel && (
                 <span className="text-amber-400 font-medium">頻道無人已暫停</span>
               )}
@@ -456,6 +527,19 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
           >
             {state?.voiceChannelId ? '切換頻道' : '加入語音'}
           </button>
+          {(state?.playbackSourceMode === 'spotify' || state?.playbackSourceMode === 'dual') && (
+            <button
+              type="button"
+              onClick={() => void handleToggleSpotifyConnect()}
+              className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                state.spotifyConnectActive
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
+                  : 'bg-slate-800 hover:bg-emerald-600/80 text-slate-200'
+              }`}
+            >
+              {state.spotifyConnectActive ? '🟢 關閉 Spotify 投放' : '🟢 開啟 Spotify 投放'}
+            </button>
+          )}
           {state?.voiceChannelId && (
             <button
               type="button"

@@ -10,7 +10,7 @@ import type { PlayerManager } from '../../audio/playerManager.js';
 import type { AppConfig } from '../../config.js';
 import type { AppDatabase } from '../../db/repositories.js';
 import type { ActionLogService } from '../../services/actionLogService.js';
-import type { GuildSettings } from '../../types/music.js';
+import type { GuildSettings, PlaybackSourceMode } from '../../types/music.js';
 import { normalizePublicUrl, signMagicAccessToken } from '../../web/auth.js';
 import type { ControlPanelManager } from '../panelManager.js';
 import {
@@ -72,6 +72,13 @@ const TOGGLE_META: Record<
   },
 };
 
+const SOURCE_MODE_ORDER: PlaybackSourceMode[] = ['youtube', 'spotify', 'dual'];
+const SOURCE_MODE_META: Record<PlaybackSourceMode, { label: string; shortLabel: string; emoji: string }> = {
+  youtube: { label: 'YouTube 模式（預設）', shortLabel: 'YouTube', emoji: '▶️' },
+  spotify: { label: 'Spotify 模式（純直連）', shortLabel: 'Spotify', emoji: '🟢' },
+  dual: { label: '雙模式（YouTube + Spotify）', shortLabel: '雙模式', emoji: '🔀' },
+};
+
 function isQuickToggleKey(value: string | undefined): value is QuickToggleSettingKey {
   return Boolean(value && value in TOGGLE_META);
 }
@@ -104,7 +111,9 @@ export function buildEphemeralSettingsPayload(
     settings.trackFadeMode === 'crossfade' ? '重疊 Crossfade' : '依序淡出再淡入';
   const defaultModeLabel = settings.defaultPlaylistMode === 'sequential' ? '依序循環' : '隨機播放';
 
+  const sourceModeMeta = SOURCE_MODE_META[settings.playbackSourceMode];
   const statusLines = [
+    `${sourceModeMeta.emoji} **播放音源模式**：${sourceModeMeta.label}`,
     `${TOGGLE_META.normalizeVolume.emoji} **標準化音量**：${settings.normalizeVolume ? `開啟 (${settings.normalizeTargetLufs} LUFS)` : '關閉'}`,
     `${TOGGLE_META.pauseFadeEnabled.emoji} **暫停／繼續淡出淡入**：${settings.pauseFadeEnabled ? `開啟 (${settings.pauseFadeSec} 秒)` : '關閉'}`,
     `${TOGGLE_META.trackFadeEnabled.emoji} **接歌淡出淡入**：${settings.trackFadeEnabled ? `開啟 (${trackFadeModeLabel} • ${settings.trackFadeSec} 秒)` : '關閉'}`,
@@ -143,6 +152,11 @@ export function buildEphemeralSettingsPayload(
   );
 
   const row3 = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId('cfg:cycle:playbackSourceMode')
+      .setEmoji(sourceModeMeta.emoji)
+      .setLabel(`音源：${sourceModeMeta.shortLabel}`)
+      .setStyle(settings.playbackSourceMode === 'youtube' ? ButtonStyle.Secondary : ButtonStyle.Primary),
     new ButtonBuilder()
       .setCustomId('cfg:refresh')
       .setEmoji('🔄')
@@ -231,6 +245,46 @@ export async function handleSettingsPanelInteraction(
         settings,
         defaultPlaylistCount,
         canAccessWeb,
+      }),
+    );
+    return true;
+  }
+
+  if (action === 'cycle' && key === 'playbackSourceMode') {
+    const denyReason = deps.checkPlaybackAccess(interaction);
+    if (denyReason) {
+      await deps.actionLogs.replyNotice(interaction, denyReason, 'warning');
+      return true;
+    }
+
+    const current = deps.db.getGuildSettings(guildId);
+    const nextIdx = (SOURCE_MODE_ORDER.indexOf(current.playbackSourceMode) + 1) % SOURCE_MODE_ORDER.length;
+    const nextMode = SOURCE_MODE_ORDER[nextIdx];
+    const updated = deps.db.updateGuildSettings(guildId, { playbackSourceMode: nextMode });
+    const meta = SOURCE_MODE_META[nextMode];
+
+    const player = deps.players.getOrCreate(guildId);
+    player.onSettingsChanged(false);
+    deps.panelManager.scheduleRefresh(guildId, 200);
+
+    const actorName =
+      (interaction.member as GuildMember | null)?.displayName || interaction.user.username;
+    await deps.actionLogs.log({
+      guildId,
+      actorId: interaction.user.id,
+      actorName,
+      source: 'discord',
+      action: '快速切換播放音源模式',
+      details: `播放音源模式：${meta.label}`,
+    });
+
+    const defaultPlaylistCount = deps.db.listDefaultPlaylistTracks(guildId).length;
+    await interaction.update(
+      buildEphemeralSettingsPayload({
+        settings: updated,
+        defaultPlaylistCount,
+        canAccessWeb,
+        notice: `✅ 已切換為「${meta.label}」`,
       }),
     );
     return true;

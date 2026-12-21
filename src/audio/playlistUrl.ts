@@ -1,5 +1,14 @@
 import crypto from 'node:crypto';
 
+export type SpotifyResourceType =
+  | 'track'
+  | 'album'
+  | 'playlist'
+  | 'artist'
+  | 'episode'
+  | 'show'
+  | 'short';
+
 export interface UrlAnalysis {
   isUrl: boolean;
   isPlaylist: boolean;
@@ -8,7 +17,50 @@ export interface UrlAnalysis {
   listId: string | null;
   singleVideoUrl: string | null;
   normalizedUrl: string;
-  source: 'youtube' | 'soundcloud' | 'bilibili' | 'direct' | 'search';
+  source: 'youtube' | 'soundcloud' | 'bilibili' | 'spotify' | 'direct' | 'search';
+  spotifyType?: SpotifyResourceType;
+  needsRedirect?: boolean;
+}
+
+const SPOTIFY_ID_RE = /^[A-Za-z0-9]{22}$/;
+const SPOTIFY_URI_RE = /^spotify:(?:user:[^:]+:)?(track|album|playlist|artist|episode|show):([A-Za-z0-9]{22})$/i;
+
+function buildSpotifyAnalysis(
+  type: Exclude<SpotifyResourceType, 'short'>,
+  id: string,
+): UrlAnalysis {
+  const canonicalUrl = `https://open.spotify.com/${type}/${id}`;
+  const isSingle = type === 'track' || type === 'episode';
+  return {
+    isUrl: true,
+    isPlaylist: !isSingle,
+    hasSingleVideo: isSingle,
+    videoId: isSingle ? id : null,
+    listId: !isSingle ? id : null,
+    singleVideoUrl: isSingle ? canonicalUrl : null,
+    normalizedUrl: canonicalUrl,
+    source: 'spotify',
+    spotifyType: type,
+  };
+}
+
+export function toSpotifyUri(urlOrUri: string): string | null {
+  const analysis = analyzeInputUrl(urlOrUri);
+  if (analysis.source !== 'spotify' || !analysis.spotifyType || analysis.spotifyType === 'short') {
+    return null;
+  }
+  const id = analysis.videoId || analysis.listId;
+  if (!id) return null;
+  return `spotify:${analysis.spotifyType}:${id}`;
+}
+
+export function isSpotifyTrackUrl(urlOrUri: string): boolean {
+  const analysis = analyzeInputUrl(urlOrUri);
+  return (
+    analysis.source === 'spotify' &&
+    (analysis.spotifyType === 'track' || analysis.spotifyType === 'episode') &&
+    Boolean(analysis.videoId)
+  );
 }
 
 export function isHttpUrl(input: string): boolean {
@@ -24,6 +76,15 @@ export function isHttpUrl(input: string): boolean {
 
 export function analyzeInputUrl(rawInput: string): UrlAnalysis {
   const trimmed = rawInput.trim();
+
+  // Spotify URI (e.g. spotify:track:4cOdK2wGLETKBW3PvgPWqT or spotify:user:foo:playlist:...)
+  const uriMatch = SPOTIFY_URI_RE.exec(trimmed);
+  if (uriMatch) {
+    const type = uriMatch[1].toLowerCase() as Exclude<SpotifyResourceType, 'short'>;
+    const id = uriMatch[2];
+    return buildSpotifyAnalysis(type, id);
+  }
+
   if (!isHttpUrl(trimmed)) {
     return {
       isUrl: false,
@@ -39,6 +100,49 @@ export function analyzeInputUrl(rawInput: string): UrlAnalysis {
 
   const parsed = new URL(trimmed);
   const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+
+  // Spotify short share links (spotify.link / spoti.fi)
+  if (host === 'spotify.link' || host === 'spoti.fi') {
+    return {
+      isUrl: true,
+      isPlaylist: false,
+      hasSingleVideo: false,
+      videoId: null,
+      listId: null,
+      singleVideoUrl: null,
+      normalizedUrl: trimmed,
+      source: 'spotify',
+      spotifyType: 'short',
+      needsRedirect: true,
+    };
+  }
+
+  // Spotify web links (open.spotify.com / play.spotify.com, optional /intl-xx/ or /embed/ or /user/<uId>/)
+  if (host === 'open.spotify.com' || host === 'play.spotify.com') {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    let idx = 0;
+    if (segments[idx] && /^intl-[a-z-]+$/i.test(segments[idx])) idx++;
+    if (segments[idx]?.toLowerCase() === 'embed') idx++;
+    if (segments[idx]?.toLowerCase() === 'user' && segments[idx + 2]?.toLowerCase() === 'playlist') {
+      idx += 2;
+    }
+
+    const rawType = segments[idx]?.toLowerCase();
+    const rawId = segments[idx + 1];
+    if (
+      rawType &&
+      rawId &&
+      SPOTIFY_ID_RE.test(rawId) &&
+      (rawType === 'track' ||
+        rawType === 'album' ||
+        rawType === 'playlist' ||
+        rawType === 'artist' ||
+        rawType === 'episode' ||
+        rawType === 'show')
+    ) {
+      return buildSpotifyAnalysis(rawType, rawId);
+    }
+  }
 
   // YouTube & YouTube Music
   if (
@@ -125,6 +229,9 @@ export function buildTrackKey(url: string, extractorId?: string | null, extracto
   const analysis = analyzeInputUrl(url);
   if (analysis.source === 'youtube' && analysis.videoId) {
     return `yt_${analysis.videoId}`;
+  }
+  if (analysis.source === 'spotify' && analysis.videoId) {
+    return `sp_${analysis.videoId}`;
   }
   if (extractor && extractorId) {
     const safePrefix = extractor.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12);

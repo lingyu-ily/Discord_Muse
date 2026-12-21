@@ -1,6 +1,44 @@
 export type LoopMode = 'off' | 'track' | 'queue';
 export type DefaultPlaylistMode = 'shuffle' | 'sequential';
 export type TrackFadeMode = 'sequential' | 'crossfade';
+export type PlaybackSourceMode = 'youtube' | 'spotify' | 'dual';
+export type SpotifyAuthMode = 'device_auth' | 'zeroconf';
+export type SpotifyDaemonState =
+  | 'disabled'
+  | 'unsupported_os'
+  | 'starting'
+  | 'awaiting_auth'
+  | 'ready'
+  | 'error';
+export type SpotifyPlaybackMode = 'idle' | 'queue_track' | 'connect_cast';
+
+export interface SpotifyDaemonStatus {
+  enabled: boolean;
+  supportedPlatform: boolean;
+  state: SpotifyDaemonState;
+  deviceName: string;
+  authMode: SpotifyAuthMode;
+  bitrate: number;
+  pairingUrl: string | null;
+  pairingCode: string | null;
+  accountUsername: string | null;
+  lastError: string | null;
+  activeGuildId: string | null;
+  activeMode: SpotifyPlaybackMode;
+}
+
+export interface SpotifyCacheStats {
+  enabled: boolean;
+  cacheDir: string;
+  totalBytes: number;
+  maxBytes: number;
+  fileCount: number;
+  entries: Array<{
+    relativePath: string;
+    fileSizeBytes: number;
+    modifiedAt: number;
+  }>;
+}
 export type CacheState = 'idle' | 'queued' | 'downloading' | 'cached' | 'failed';
 export type ActionReplyMode = 'ephemeral' | 'channel' | 'channel_autodelete' | 'silent';
 export type ActionSource = 'discord' | 'web' | 'system';
@@ -114,6 +152,8 @@ export interface GuildPlayerSnapshot {
   trackFadeEnabled: boolean;
   trackFadeMode: TrackFadeMode;
   trackFadeSec: number;
+  playbackSourceMode: PlaybackSourceMode;
+  spotifyConnectActive: boolean;
   updatedAt: number;
 }
 
@@ -150,6 +190,7 @@ export interface GuildSettings {
   trackFadeEnabled: boolean;
   trackFadeMode: TrackFadeMode;
   trackFadeSec: number;
+  playbackSourceMode: PlaybackSourceMode;
 }
 
 export interface GlobalSettings {
@@ -162,6 +203,8 @@ export interface GlobalSettings {
   precacheConcurrency: number;
   ytdlpCookiesPath: string;
   webPublicUrl: string;
+  spotifyCacheEnabled: boolean;
+  spotifyCacheMaxSizeMb: number;
 }
 
 export interface AuthSessionInfo {

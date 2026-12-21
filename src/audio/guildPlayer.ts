@@ -31,7 +31,13 @@ import {
   PcmMixerStream,
   type FadeCurve,
 } from './pcmMixer.js';
-import type { YtDlpService } from './ytdlp.js';
+import { isSpotifyTrackUrl } from './playlistUrl.js';
+import type {
+  ConnectCastTrackUpdate,
+  SpotifyLiveStreamHandle,
+  SpotifyPlaybackCoordinator,
+} from './spotifyPlayback.js';
+import { isTrackAllowedInMode, type YtDlpService } from './ytdlp.js';
 
 const MANUAL_FADE_CAP_SEC = 1.5;
 const AUDIO_PLAYER_MAX_MISSED_FRAMES = 750; // 15s tolerance for FFmpeg startup, single-pass loudnorm, and HTTP reconnects
@@ -56,6 +62,7 @@ interface ResolvedTrackInput {
   inputSource: string;
   isLocalFile: boolean;
   cachedEntry: CacheEntry | null;
+  spotifyStream?: SpotifyLiveStreamHandle;
 }
 
 interface StartFadeOptions {
@@ -92,6 +99,10 @@ export class GuildPlayer extends EventEmitter {
   private consecutiveDefaultErrors = 0;
   private pendingNextDefaultKey: string | null = null;
 
+  private spotifyConnectActive = false;
+  private connectBasePositionSec = 0;
+  private connectPositionUpdatedAt = 0;
+
   private readonly emptyController: EmptyChannelController;
 
   constructor(
@@ -100,6 +111,7 @@ export class GuildPlayer extends EventEmitter {
     private readonly cache: CacheManager,
     private readonly ytdlp: YtDlpService,
     private readonly binaries: BinaryManager,
+    private readonly spotifyPlayback: SpotifyPlaybackCoordinator | null = null,
   ) {
     super();
 
@@ -247,6 +259,16 @@ export class GuildPlayer extends EventEmitter {
 
   getPositionSec(): number {
     if (!this.currentTrack) return 0;
+    if (this.spotifyConnectActive) {
+      const elapsed =
+        this.status === 'playing' && this.connectPositionUpdatedAt > 0
+          ? (Date.now() - this.connectPositionUpdatedAt) / 1000
+          : 0;
+      const pos = Math.floor(this.connectBasePositionSec + elapsed);
+      return this.currentTrack.durationSec > 0
+        ? Math.min(this.currentTrack.durationSec, Math.max(0, pos))
+        : Math.max(0, pos);
+    }
     const playedMs = this.mixer?.getPrimaryPlayedMs() ?? 0;
     const pos = Math.floor(this.seekOffsetSec + playedMs / 1000);
     if (this.currentTrack.durationSec > 0) {
@@ -293,14 +315,155 @@ export class GuildPlayer extends EventEmitter {
       trackFadeEnabled: settings.trackFadeEnabled,
       trackFadeMode: settings.trackFadeMode,
       trackFadeSec: settings.trackFadeSec,
+      playbackSourceMode: settings.playbackSourceMode,
+      spotifyConnectActive: this.spotifyConnectActive,
       updatedAt: Date.now(),
     };
+  }
+
+  private isSpotifyTrack(track: Pick<Track, 'source' | 'url' | 'trackKey'> | null): boolean {
+    if (!track) return false;
+    return (
+      track.source.toLowerCase() === 'spotify' ||
+      track.trackKey.startsWith('sp_') ||
+      isSpotifyTrackUrl(track.url)
+    );
+  }
+
+  private listAllowedDefaultTracks() {
+    const settings = this.db.getGuildSettings(this.guildId);
+    return this.db
+      .listDefaultPlaylistTracks(this.guildId)
+      .filter((t) => isTrackAllowedInMode(t, settings.playbackSourceMode));
+  }
+
+  isSpotifyConnectActive(): boolean {
+    return this.spotifyConnectActive;
+  }
+
+  async startSpotifyConnectMode(): Promise<void> {
+    if (!this.connection) {
+      throw new Error('機器人尚未加入語音頻道，請先加入語音頻道後再開啟 Spotify Connect 投放。');
+    }
+    if (!this.spotifyPlayback) {
+      throw new Error('Spotify 直連播放模組未啟用。');
+    }
+
+    this.playGeneration++;
+    this.suppressNextIdle = true;
+    this.crossfadeInProgress = false;
+    this.pendingNextDefaultKey = null;
+    this.mixer?.clearAllDecks();
+    this.activeDeckId = null;
+    this.currentTrack = null;
+    this.seekOffsetSec = 0;
+
+    const handle = await this.spotifyPlayback.bindConnectGuild(this.guildId);
+    this.spotifyConnectActive = true;
+    this.connectBasePositionSec = 0;
+    this.connectPositionUpdatedAt = Date.now();
+
+    const { stdout, cleanup } = this.spawnFfmpegForInput(
+      {
+        inputSource: 'pipe:0',
+        isLocalFile: false,
+        cachedEntry: null,
+        spotifyStream: handle,
+      },
+      0,
+    );
+
+    const mixer = this.ensureMixerSession();
+    mixer.setHoldOpenWhileBuffering(true);
+    const shouldPause = this.emptyController.getHumanCount() === 0;
+    if (shouldPause) {
+      mixer.pauseImmediate();
+      this.audioPlayer.pause(true);
+      this.status = 'paused';
+    } else {
+      mixer.resumeImmediate();
+      this.audioPlayer.unpause();
+      this.status = 'idle';
+    }
+
+    this.activeDeckId = mixer.setPrimaryDeck({
+      stream: stdout,
+      durationSec: 0,
+      seekOffsetSec: 0,
+      cleanup,
+    });
+    this.emitState();
+  }
+
+  stopSpotifyConnectMode(releaseCoordinator = true): void {
+    if (!this.spotifyConnectActive) return;
+    this.spotifyConnectActive = false;
+    this.connectBasePositionSec = 0;
+    this.connectPositionUpdatedAt = 0;
+    this.playGeneration++;
+    this.suppressNextIdle = true;
+    this.audioPlayer.stop(true);
+    this.destroyMixerSession();
+    if (this.currentTrack?.requesterId === 'spotify-connect') {
+      this.currentTrack = null;
+    }
+    this.status = 'idle';
+    this.seekOffsetSec = 0;
+    if (releaseCoordinator) {
+      this.spotifyPlayback?.unbindConnectGuild(this.guildId);
+    }
+    this.emitState();
+  }
+
+  handleSpotifyConnectTrack(update: ConnectCastTrackUpdate): void {
+    if (!this.spotifyConnectActive) return;
+    this.currentTrack = update.track;
+    this.connectBasePositionSec = update.positionSec;
+    this.connectPositionUpdatedAt = Date.now();
+    this.emitState();
+  }
+
+  handleSpotifyConnectPlaying(): void {
+    if (!this.spotifyConnectActive) return;
+    if (this.status !== 'playing') {
+      this.connectPositionUpdatedAt = Date.now();
+    }
+    if (this.emptyController.getHumanCount() > 0) {
+      this.mixer?.resumeImmediate();
+      this.audioPlayer.unpause();
+      this.status = 'playing';
+    }
+    this.emitState();
+  }
+
+  handleSpotifyConnectPaused(): void {
+    if (!this.spotifyConnectActive) return;
+    this.connectBasePositionSec = this.getPositionSec();
+    this.connectPositionUpdatedAt = Date.now();
+    this.status = 'paused';
+    this.emitState();
+  }
+
+  handleSpotifyConnectSeek(positionSec: number): void {
+    if (!this.spotifyConnectActive) return;
+    this.connectBasePositionSec = Math.max(0, positionSec);
+    this.connectPositionUpdatedAt = Date.now();
+    this.emitState();
+  }
+
+  handleSpotifyConnectStopped(): void {
+    if (!this.spotifyConnectActive) return;
+    this.currentTrack = null;
+    this.connectBasePositionSec = 0;
+    this.connectPositionUpdatedAt = 0;
+    this.status = 'idle';
+    this.emitState();
   }
 
   private hasEnabledDefaultPlaylist(): boolean {
     const settings = this.db.getGuildSettings(this.guildId);
     if (!settings.defaultPlaylistEnabled) return false;
-    return this.db.countDefaultPlaylistTracks(this.guildId) > 0;
+    return this.listAllowedDefaultTracks().length > 0;
   }
 
   private canAutoStartDefaultPlaylist(): boolean {
@@ -325,7 +488,7 @@ export class GuildPlayer extends EventEmitter {
       settings.defaultPlaylistEnabled &&
       this.emptyController.getHumanCount() > 0
     ) {
-      const count = this.db.countDefaultPlaylistTracks(this.guildId);
+      const count = this.listAllowedDefaultTracks().length;
       if (count > 0 && this.consecutiveDefaultErrors < Math.min(count, 5)) {
         return true;
       }
@@ -546,6 +709,11 @@ export class GuildPlayer extends EventEmitter {
     const prevChannelId = this.voiceChannelId;
     this.playGeneration++;
     this.suppressNextIdle = true;
+    const wasConnectCast = this.spotifyConnectActive;
+    this.spotifyConnectActive = false;
+    this.connectBasePositionSec = 0;
+    this.connectPositionUpdatedAt = 0;
+    this.spotifyPlayback?.releaseGuild(this.guildId, true);
     this.audioPlayer.stop(true);
     this.destroyMixerSession();
     this.pendingNextDefaultKey = null;
@@ -554,8 +722,8 @@ export class GuildPlayer extends EventEmitter {
       this.queue = [];
       this.currentTrack = null;
     } else if (this.currentTrack) {
-      // Put user-requested track back at top of queue; never pollute user queue with default playlist tracks
-      if (!this.currentTrack.isDefaultPlaylist) {
+      // Put user-requested track back at top of queue; never pollute user queue with default/connect tracks
+      if (!this.currentTrack.isDefaultPlaylist && !wasConnectCast && this.currentTrack.requesterId !== 'spotify-connect') {
         this.queue.unshift(this.currentTrack);
       }
       this.currentTrack = null;
@@ -615,6 +783,10 @@ export class GuildPlayer extends EventEmitter {
     if (accepted.length > 0) {
       this.defaultPlaylistSuppressed = false;
       this.consecutiveDefaultErrors = 0;
+      if (this.spotifyConnectActive) {
+        // Exit Spotify Connect cast mode smoothly when a user enqueues tracks into the bot queue
+        this.stopSpotifyConnectMode(true);
+      }
     }
 
     if (playNow) {
@@ -662,7 +834,7 @@ export class GuildPlayer extends EventEmitter {
       settings.defaultPlaylistEnabled &&
       this.emptyController.getHumanCount() > 0
     ) {
-      const defaultTracks = this.db.listDefaultPlaylistTracks(this.guildId);
+      const defaultTracks = this.listAllowedDefaultTracks();
       if (defaultTracks.length > 0) {
         const errorLimit = Math.min(defaultTracks.length, 5);
         if (this.consecutiveDefaultErrors >= errorLimit) {
@@ -723,7 +895,7 @@ export class GuildPlayer extends EventEmitter {
       settings.defaultPlaylistEnabled &&
       this.emptyController.getHumanCount() > 0
     ) {
-      const defaultTracks = this.db.listDefaultPlaylistTracks(this.guildId);
+      const defaultTracks = this.listAllowedDefaultTracks();
       if (defaultTracks.length > 0) {
         const errorLimit = Math.min(defaultTracks.length, 5);
         if (this.consecutiveDefaultErrors < errorLimit) {
@@ -782,7 +954,49 @@ export class GuildPlayer extends EventEmitter {
     track: Track,
     expectedGen: number,
     cacheWaitMs = 12_000,
+    seekSec = 0,
   ): Promise<{ ok: true; data: ResolvedTrackInput } | { ok: false; cancelled: boolean; error?: string }> {
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (!isTrackAllowedInMode(track, settings.playbackSourceMode)) {
+      return {
+        ok: false,
+        cancelled: false,
+        error: `曲目「${track.title}」的來源與目前伺服器模式 (${settings.playbackSourceMode}) 不相容，已略過。`,
+      };
+    }
+
+    if (this.isSpotifyTrack(track)) {
+      if (!this.spotifyPlayback) {
+        return {
+          ok: false,
+          cancelled: false,
+          error: 'Spotify 直連播放模組未啟用。',
+        };
+      }
+      try {
+        const spotifyStream = await this.spotifyPlayback.startTrackForGuild(
+          this.guildId,
+          track.url,
+          seekSec,
+        );
+        if (expectedGen !== this.playGeneration) {
+          spotifyStream.cleanup();
+          return { ok: false, cancelled: true };
+        }
+        return {
+          ok: true,
+          data: {
+            inputSource: 'pipe:0',
+            isLocalFile: false,
+            cachedEntry: null,
+            spotifyStream,
+          },
+        };
+      } catch (err) {
+        return { ok: false, cancelled: false, error: (err as Error).message };
+      }
+    }
+
     let cachedEntry = this.cache.getCachedEntry(track.trackKey);
     if (!cachedEntry && cacheWaitMs > 0) {
       cachedEntry = await this.cache.ensureCached(track, cacheWaitMs);
@@ -833,22 +1047,37 @@ export class GuildPlayer extends EventEmitter {
     });
 
     const ffmpegArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
-    if (!resolved.isLocalFile) {
-      ffmpegArgs.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    const isSpotifyLive = Boolean(resolved.spotifyStream);
+    if (isSpotifyLive) {
+      // go-librespot pipe backend outputs signed 16-bit little-endian stereo PCM at 44100Hz
+      ffmpegArgs.push('-f', 's16le', '-ar', '44100', '-ac', '2', '-i', 'pipe:0');
+    } else {
+      if (!resolved.isLocalFile) {
+        ffmpegArgs.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+      }
+      if (seekSec > 0) {
+        ffmpegArgs.push('-ss', String(seekSec));
+      }
+      ffmpegArgs.push('-i', resolved.inputSource, '-vn');
     }
-    if (seekSec > 0) {
-      ffmpegArgs.push('-ss', String(seekSec));
-    }
-    ffmpegArgs.push('-i', resolved.inputSource, '-vn');
     if (normFilter) {
       ffmpegArgs.push('-af', normFilter);
     }
     ffmpegArgs.push('-f', 's16le', '-ar', String(PCM_SAMPLE_RATE), '-ac', String(PCM_CHANNELS), 'pipe:1');
 
     const ffmpegBin = this.binaries.resolveFfmpeg();
-    const proc = spawn(ffmpegBin, ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(ffmpegBin, ffmpegArgs, {
+      stdio: [isSpotifyLive ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
 
-    proc.stderr.on('data', (chunk: Buffer) => {
+    if (isSpotifyLive && resolved.spotifyStream && proc.stdin) {
+      proc.stdin.on('error', () => {
+        // ignore EPIPE when ffmpeg exits cleanly or is torn down
+      });
+      resolved.spotifyStream.stream.pipe(proc.stdin);
+    }
+
+    proc.stderr?.on('data', (chunk: Buffer) => {
       const msg = chunk.toString('utf8').trim();
       if (msg) {
         console.warn(`[FFmpeg ${this.guildId}] ${msg}`);
@@ -860,13 +1089,18 @@ export class GuildPlayer extends EventEmitter {
       if (killed) return;
       killed = true;
       try {
+        resolved.spotifyStream?.cleanup();
+      } catch {
+        // ignore
+      }
+      try {
         proc.kill('SIGKILL');
       } catch {
         // ignore
       }
     };
 
-    return { stdout: proc.stdout, cleanup };
+    return { stdout: proc.stdout!, cleanup };
   }
 
   private attachResolvedTrackToMixer(
@@ -936,7 +1170,7 @@ export class GuildPlayer extends EventEmitter {
     }
     this.emitState();
 
-    const result = await this.resolveTrackInput(track, gen);
+    const result = await this.resolveTrackInput(track, gen, 12_000, this.seekOffsetSec);
     if (!result.ok) {
       if (result.cancelled) return;
       await this.handleTrackResolveFailure(track, gen, result.error ?? '未知播放錯誤');
@@ -975,7 +1209,10 @@ export class GuildPlayer extends EventEmitter {
     );
     const actualFadeOutSec = Math.min(effectiveFadeSec, Math.max(0.3, remainingSec));
 
-    if (settings.trackFadeMode === 'sequential') {
+    if (
+      settings.trackFadeMode === 'sequential' ||
+      this.isSpotifyTrack(this.currentTrack)
+    ) {
       const gen = this.playGeneration;
       this.mixer?.fadeOutPrimaryInPlace(actualFadeOutSec, () => {
         if (gen !== this.playGeneration || deckId !== this.activeDeckId) return;
@@ -997,6 +1234,9 @@ export class GuildPlayer extends EventEmitter {
 
     const candidate = this.peekNextTrackCandidate(finished);
     if (!candidate) return;
+    if (this.isSpotifyTrack(finished) || this.isSpotifyTrack(candidate.track)) {
+      return;
+    }
 
     const gen = this.playGeneration;
     this.crossfadeInProgress = true;
@@ -1071,6 +1311,12 @@ export class GuildPlayer extends EventEmitter {
     if (deckId !== this.activeDeckId) return;
     this.activeDeckId = null;
 
+    if (this.spotifyConnectActive) {
+      // Live Spotify Connect stream ended unexpectedly; exit connect mode cleanly without advancing bot queue
+      this.stopSpotifyConnectMode(true);
+      return;
+    }
+
     const settings = this.db.getGuildSettings(this.guildId);
     const fadeInOpts: StartFadeOptions =
       settings.trackFadeEnabled && this.hasNextTrack()
@@ -1125,7 +1371,8 @@ export class GuildPlayer extends EventEmitter {
       settings.trackFadeEnabled &&
       this.status === 'playing' &&
       this.mixer !== null &&
-      this.activeDeckId !== null;
+      this.activeDeckId !== null &&
+      !this.isSpotifyTrack(this.currentTrack);
 
     if (!canFade) {
       this.playGeneration++;
@@ -1230,6 +1477,9 @@ export class GuildPlayer extends EventEmitter {
       this.mixer?.pauseImmediate();
       this.audioPlayer.pause(true);
       this.status = 'paused';
+      if (this.spotifyConnectActive || this.isSpotifyTrack(this.currentTrack)) {
+        void this.spotifyPlayback?.pauseForGuild(this.guildId);
+      }
       this.emitState();
       return true;
     }
@@ -1241,12 +1491,33 @@ export class GuildPlayer extends EventEmitter {
     this.mixer!.fadeOutForPause(settings.pauseFadeSec, () => {
       if (this.status === 'paused' && gen === this.playGeneration) {
         this.audioPlayer.pause(true);
+        if (this.spotifyConnectActive || this.isSpotifyTrack(this.currentTrack)) {
+          void this.spotifyPlayback?.pauseForGuild(this.guildId);
+        }
       }
     });
     return true;
   }
 
   resume(): boolean {
+    if (this.spotifyConnectActive) {
+      this.emptyController.onManualResume();
+      const settings = this.db.getGuildSettings(this.guildId);
+      if (this.mixer) {
+        if (settings.pauseFadeEnabled) {
+          this.mixer.fadeInFromPause(settings.pauseFadeSec);
+        } else {
+          this.mixer.resumeImmediate();
+        }
+      }
+      this.audioPlayer.unpause();
+      void this.spotifyPlayback?.resumeForGuild(this.guildId);
+      this.connectPositionUpdatedAt = Date.now();
+      this.status = 'playing';
+      this.emitState();
+      return true;
+    }
+
     if (!this.currentTrack) {
       if (this.connection && (this.queue.length > 0 || this.hasEnabledDefaultPlaylist())) {
         this.defaultPlaylistSuppressed = false;
@@ -1267,6 +1538,9 @@ export class GuildPlayer extends EventEmitter {
       }
     }
     this.audioPlayer.unpause();
+    if (this.isSpotifyTrack(this.currentTrack)) {
+      void this.spotifyPlayback?.resumeForGuild(this.guildId);
+    }
     this.status = 'playing';
     this.emitState();
     return true;
@@ -1315,6 +1589,11 @@ export class GuildPlayer extends EventEmitter {
   }
 
   async skip(count = 1): Promise<Track | null> {
+    if (this.spotifyConnectActive) {
+      const current = this.currentTrack;
+      await this.spotifyPlayback?.nextForConnectGuild(this.guildId);
+      return current;
+    }
     if (!this.currentTrack) return null;
     const skipped = this.currentTrack;
 
@@ -1331,6 +1610,11 @@ export class GuildPlayer extends EventEmitter {
   }
 
   async previous(): Promise<Track | null> {
+    if (this.spotifyConnectActive) {
+      const current = this.currentTrack;
+      await this.spotifyPlayback?.prevForConnectGuild(this.guildId);
+      return current;
+    }
     // If more than 5 seconds into current track, restart current track
     if (this.currentTrack && this.getPositionSec() > 5) {
       await this.seek(0);
@@ -1362,6 +1646,10 @@ export class GuildPlayer extends EventEmitter {
     this.suppressNextIdle = true;
     this.defaultPlaylistSuppressed = true;
     this.pendingNextDefaultKey = null;
+    this.spotifyConnectActive = false;
+    this.connectBasePositionSec = 0;
+    this.connectPositionUpdatedAt = 0;
+    this.spotifyPlayback?.releaseGuild(this.guildId, true);
     this.audioPlayer.stop(true);
     this.destroyMixerSession();
     this.currentTrack = null;
@@ -1380,6 +1668,13 @@ export class GuildPlayer extends EventEmitter {
         ? Math.min(this.currentTrack.durationSec - 1, Math.floor(seconds))
         : Math.floor(seconds),
     );
+    if (this.spotifyConnectActive) {
+      await this.spotifyPlayback?.seekForGuild(this.guildId, target);
+      this.connectBasePositionSec = target;
+      this.connectPositionUpdatedAt = Date.now();
+      this.emitState();
+      return true;
+    }
     const wasPaused = this.status === 'paused';
     this.playGeneration++;
     this.crossfadeInProgress = false;
@@ -1500,6 +1795,10 @@ export class GuildPlayer extends EventEmitter {
 
   onSettingsChanged(normalizationChanged = false): void {
     this.emptyController.onSettingsChanged();
+    const settings = this.db.getGuildSettings(this.guildId);
+    if (settings.playbackSourceMode === 'youtube' && this.spotifyConnectActive) {
+      this.stopSpotifyConnectMode(true);
+    }
     if (normalizationChanged) {
       void this.reloadAudioPipeline();
       return;
@@ -1564,8 +1863,11 @@ export class GuildPlayer extends EventEmitter {
   }
 
   private persistQueue(): void {
-    // Do not persist default-playlist tracks as user currentTrack
-    const persistedCurrent = this.currentTrack?.isDefaultPlaylist ? null : this.currentTrack;
+    // Do not persist default-playlist or Spotify Connect live tracks as user currentTrack
+    const persistedCurrent =
+      this.currentTrack?.isDefaultPlaylist || this.currentTrack?.requesterId === 'spotify-connect'
+        ? null
+        : this.currentTrack;
     this.db.saveGuildQueue(
       this.guildId,
       persistedCurrent,

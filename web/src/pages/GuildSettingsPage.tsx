@@ -7,6 +7,7 @@ import type {
   DefaultPlaylistMode,
   GuildSettings,
   GuildSummary,
+  PlaybackSourceMode,
   TrackFadeMode,
 } from '../types';
 
@@ -77,6 +78,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           trackFadeEnabled: settings.trackFadeEnabled,
           trackFadeMode: settings.trackFadeMode,
           trackFadeSec: settings.trackFadeSec,
+          playbackSourceMode: settings.playbackSourceMode,
         }),
       });
       setSettings(updated);
@@ -128,6 +130,55 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           {saving ? '儲存中...' : '儲存變更'}
         </button>
       </div>
+
+      {/* Playback Source Mode */}
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex items-center gap-2 text-emerald-400 font-semibold">
+          <Radio className="h-5 w-5" />
+          播放音源模式 (YouTube / Spotify / 雙模式)
+        </div>
+        <p className="text-xs text-slate-400">
+          預設為 YouTube 模式；切換為 Spotify 模式或雙模式後，可直接透過 go-librespot 串流 Spotify 原始音訊並支援 Spotify Connect App 投放。
+        </p>
+        <div className="grid md:grid-cols-3 gap-3">
+          {(
+            [
+              {
+                value: 'youtube' as PlaybackSourceMode,
+                title: 'YouTube 模式（預設）',
+                desc: '使用 yt-dlp 播放 YouTube / SoundCloud 等來源與獨立 YouTube 緩存。',
+              },
+              {
+                value: 'spotify' as PlaybackSourceMode,
+                title: 'Spotify 模式（純直連）',
+                desc: '僅播放 Spotify 原始音訊、Spotify 曲庫搜尋與 Spotify Connect App 投放。',
+              },
+              {
+                value: 'dual' as PlaybackSourceMode,
+                title: '雙模式（YouTube + Spotify）',
+                desc: '同時支援 YouTube 與 Spotify 直連混排、雙來源搜尋與 Spotify Connect 投放。',
+              },
+            ]
+          ).map((opt) => {
+            const active = settings.playbackSourceMode === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => update('playbackSourceMode', opt.value)}
+                className={`text-left rounded-xl border p-3.5 transition cursor-pointer ${
+                  active
+                    ? 'border-emerald-500/70 bg-emerald-500/10 text-white'
+                    : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                }`}
+              >
+                <div className="text-sm font-semibold">{opt.title}</div>
+                <div className="text-xs text-slate-400 mt-1">{opt.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
 
       {/* Control Channel */}
       <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">

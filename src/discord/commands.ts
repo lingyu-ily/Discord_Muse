@@ -9,11 +9,11 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
   const commands = [
     new SlashCommandBuilder()
       .setName('play')
-      .setDescription('播放音樂網址或搜尋關鍵字（支援 &list= 合輯選單）')
+      .setDescription('播放音樂網址或搜尋關鍵字（依模式支援 YouTube / Spotify 與合輯選單）')
       .addStringOption((opt) =>
         opt
           .setName('query')
-          .setDescription('音樂連結、含 &list= 的合輯網址，或搜尋關鍵字')
+          .setDescription('YouTube / Spotify 連結、合輯網址，或搜尋關鍵字')
           .setRequired(true),
       )
       .addBooleanOption((opt) =>
@@ -28,6 +28,16 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
       .setDescription('搜尋前 10 筆音樂結果並由選單挑選播放')
       .addStringOption((opt) =>
         opt.setName('query').setDescription('欲搜尋的歌曲名稱或關鍵字').setRequired(true),
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('source')
+          .setDescription('搜尋來源（預設依伺服器音源模式自動決定）')
+          .addChoices(
+            { name: '依伺服器模式自動', value: 'auto' },
+            { name: 'YouTube', value: 'youtube' },
+            { name: 'Spotify', value: 'spotify' },
+          ),
       ),
 
     new SlashCommandBuilder().setName('pause').setDescription('暫停目前播放'),
@@ -115,7 +125,7 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
           .addStringOption((opt) =>
             opt
               .setName('query')
-              .setDescription('音樂連結、含 &list= 的合輯網址，或搜尋關鍵字')
+              .setDescription('YouTube / Spotify 連結、合輯網址，或搜尋關鍵字')
               .setRequired(true),
           )
           .addBooleanOption((opt) =>
@@ -167,16 +177,41 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
 
     new SlashCommandBuilder()
       .setName('cache')
-      .setDescription('檢視或清理本機音樂預先緩存')
+      .setDescription('檢視或清理本機音樂快取（YouTube 與 Spotify 分開管理）')
       .addStringOption((opt) =>
         opt
           .setName('action')
           .setDescription('執行動作')
           .setRequired(true)
           .addChoices(
-            { name: '檢視緩存狀態', value: 'status' },
-            { name: '清理未使用的緩存檔案', value: 'prune' },
+            { name: '檢視快取狀態', value: 'status' },
+            { name: '清理未使用的快取檔案', value: 'prune' },
           ),
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('target')
+          .setDescription('目標快取範圍（預設為全部）')
+          .addChoices(
+            { name: '全部（YouTube + Spotify）', value: 'all' },
+            { name: '僅 YouTube 緩存', value: 'youtube' },
+            { name: '僅 Spotify 快取', value: 'spotify' },
+          ),
+      ),
+
+    new SlashCommandBuilder()
+      .setName('spotify')
+      .setDescription('管理 Spotify 直連播放與 Spotify Connect 投放模式')
+      .addSubcommand((sub) =>
+        sub
+          .setName('connect')
+          .setDescription('加入你所在的語音頻道並開啟 Spotify Connect App 投放模式'),
+      )
+      .addSubcommand((sub) =>
+        sub.setName('disconnect').setDescription('關閉本伺服器的 Spotify Connect 投放模式'),
+      )
+      .addSubcommand((sub) =>
+        sub.setName('status').setDescription('檢視 Spotify 直連引擎連線狀態與裝置授權資訊'),
       ),
 
     new SlashCommandBuilder()
@@ -232,6 +267,16 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
             opt
               .setName('require_same_voice_channel')
               .setDescription('是否限制必須與機器人在同一個語音頻道才能點歌與控制播放'),
+          )
+          .addStringOption((opt) =>
+            opt
+              .setName('source_mode')
+              .setDescription('設定伺服器播放音源模式（預設 YouTube 模式）')
+              .addChoices(
+                { name: 'YouTube 模式（預設）', value: 'youtube' },
+                { name: 'Spotify 模式（純直連）', value: 'spotify' },
+                { name: '雙模式（YouTube + Spotify）', value: 'dual' },
+              ),
           ),
       )
       .addSubcommand((sub) =>

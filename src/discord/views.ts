@@ -14,7 +14,9 @@ import type {
   GlobalSettings,
   GuildPlayerSnapshot,
   GuildSettings,
+  PlaybackSourceMode,
   PlaylistEntry,
+  SpotifyCacheStats,
 } from '../types/music.js';
 import { formatBytes, formatDuration, truncate } from '../utils/format.js';
 import {
@@ -121,25 +123,50 @@ export function buildSearchPickerPayload(
   return toV2Payload(container);
 }
 
-export function buildCacheStatusPayload(stats: {
-  totalBytes: number;
-  maxBytes: number;
-  fileCount: number;
-  activeDownloads: number;
-  pendingDownloads: number;
-}): V2MessagePayload {
-  const container = new ContainerBuilder()
-    .setAccentColor(V2_COLORS.success)
-    .addTextDisplayComponents(
+export const PLAYBACK_SOURCE_MODE_LABELS: Record<PlaybackSourceMode, string> = {
+  youtube: 'YouTube 模式（預設）',
+  spotify: 'Spotify 模式（純直連）',
+  dual: '雙模式（YouTube + Spotify）',
+};
+
+export function buildCacheStatusPayload(
+  stats: {
+    totalBytes: number;
+    maxBytes: number;
+    fileCount: number;
+    activeDownloads: number;
+    pendingDownloads: number;
+  } | null,
+  spotifyStats: SpotifyCacheStats | null = null,
+): V2MessagePayload {
+  const container = new ContainerBuilder().setAccentColor(V2_COLORS.success);
+
+  if (stats) {
+    container.addTextDisplayComponents(
       createTextDisplay(
         [
-          '### 💾 音樂預先緩存狀態',
+          '### 💾 YouTube 音樂預先緩存狀態 (`data/cache`)',
           `**已使用空間**：${formatBytes(stats.totalBytes)} / ${formatBytes(stats.maxBytes)}`,
           `**已緩存曲目數**：${stats.fileCount} 首`,
           `**背景下載任務**：下載中 ${stats.activeDownloads} / 排隊 ${stats.pendingDownloads}`,
         ].join('\n'),
       ),
     );
+  }
+
+  if (spotifyStats) {
+    if (stats) container.addSeparatorComponents(createDivider());
+    container.addTextDisplayComponents(
+      createTextDisplay(
+        [
+          '### 🟢 Spotify 獨立音訊快取狀態 (`data/spotify-cache`)',
+          `**快取開關**：${spotifyStats.enabled ? '開啟' : '關閉'}`,
+          `**已使用空間**：${formatBytes(spotifyStats.totalBytes)} / ${formatBytes(spotifyStats.maxBytes)}`,
+          `**已快取檔案數**：${spotifyStats.fileCount} 個`,
+        ].join('\n'),
+      ),
+    );
+  }
 
   return toV2Payload(container);
 }
@@ -170,6 +197,7 @@ export function buildSettingsViewPayload(
       createTextDisplay(
         [
           '**🎚️ 音訊與無人退房設定**',
+          `播放音源模式：**${PLAYBACK_SOURCE_MODE_LABELS[s.playbackSourceMode]}**`,
           `預設音量：**${s.defaultVolume}%**`,
           `標準化音量 (EBU R128)：**${s.normalizeVolume ? `開啟 (${s.normalizeTargetLufs} LUFS)` : '關閉'}**`,
           `暫停／繼續淡出淡入：**${s.pauseFadeEnabled ? `開啟 (${s.pauseFadeSec} 秒)` : '關閉'}**`,

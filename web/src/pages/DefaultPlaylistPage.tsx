@@ -78,6 +78,7 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
   const [resolving, setResolving] = useState(false);
   const [playlistModal, setPlaylistModal] = useState<PlaylistInspection | null>(null);
   const [searchResults, setSearchResults] = useState<PlaylistEntry[] | null>(null);
+  const [searchResultSource, setSearchResultSource] = useState<'youtube' | 'spotify'>('youtube');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [selectedVoiceId, setSelectedVoiceId] = useState(
     playerState?.voiceChannelId || guild.voiceChannels[0]?.id || '',
@@ -245,7 +246,7 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
     try {
       const res = await apiRequest<
         | { type: 'playlist'; playlist: PlaylistInspection }
-        | { type: 'search'; results: PlaylistEntry[] }
+        | { type: 'search'; results: PlaylistEntry[]; source?: 'youtube' | 'spotify' }
         | { type: 'track'; track: Track }
       >(`/api/guilds/${guild.id}/player/resolve`, {
         method: 'POST',
@@ -259,6 +260,7 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
           setPlaylistModal(res.playlist);
         }
       } else if (res.type === 'search') {
+        setSearchResultSource(res.source ?? 'youtube');
         setSearchResults(res.results);
       } else if (res.type === 'track') {
         await addTracks([res.track]);
@@ -574,7 +576,7 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
                 type="text"
                 value={linkInput}
                 onChange={(e) => setLinkInput(e.target.value)}
-                placeholder="貼上音樂連結、YouTube 播放清單 / &list= 合輯網址，或輸入歌名加入預設清單..."
+                placeholder="貼上 YouTube / Spotify 連結、歌單網址，或輸入歌名加入預設清單..."
                 className="w-full rounded-xl border border-slate-700/80 bg-slate-950/80 pl-10 pr-20 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25"
               />
               <button
@@ -624,7 +626,7 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
                   key={`${item.trackKey}-${item.index}`}
                   type="button"
                   onClick={() => {
-                    void addTracks([item]).then(() => {
+                    void addTracks([{ ...item, source: searchResultSource }]).then(() => {
                       setSearchResults(null);
                       setLinkInput('');
                     });

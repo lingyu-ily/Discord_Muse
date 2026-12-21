@@ -3,8 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
+import type { SpotifyAuthMode } from './types/music.js';
 
 dotenv.config();
+
+function parseEnvBoolean(value: string | undefined, defaultValue: boolean): boolean {
+  if (value === undefined) return defaultValue;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return defaultValue;
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+  return defaultValue;
+}
 
 const envSchema = z.object({
   DISCORD_TOKEN: z.string().default(''),
@@ -24,6 +34,14 @@ const envSchema = z.object({
   YTDLP_PATH: z.string().default(''),
   FFMPEG_PATH: z.string().default(''),
   YTDLP_COOKIES_PATH: z.string().default(''),
+  SPOTIFY_ENABLED: z.string().optional(),
+  GOLIBRESPOT_PATH: z.string().default(''),
+  SPOTIFY_DEVICE_NAME: z.string().default('Discord Muse'),
+  SPOTIFY_BITRATE: z.coerce.number().int().default(320),
+  SPOTIFY_DAEMON_PORT: z.coerce.number().int().min(1024).max(65535).default(3678),
+  SPOTIFY_AUTH_MODE: z.enum(['device_auth', 'zeroconf']).default('device_auth'),
+  SPOTIFY_CACHE_ENABLED: z.string().optional(),
+  SPOTIFY_CACHE_MAX_SIZE_MB: z.coerce.number().int().min(64).max(102400).default(1024),
 });
 
 export interface AppConfig {
@@ -38,6 +56,8 @@ export interface AppConfig {
   webPublicUrl: string;
   dataDir: string;
   cacheDir: string;
+  spotifyDir: string;
+  spotifyCacheDir: string;
   binDir: string;
   dbPath: string;
   defaultCacheMaxSizeMb: number;
@@ -46,6 +66,14 @@ export interface AppConfig {
   ytdlpPath: string;
   ffmpegPath: string;
   ytdlpCookiesPath: string;
+  spotifyEnabled: boolean;
+  goLibrespotPath: string;
+  spotifyDeviceName: string;
+  spotifyBitrate: 96 | 160 | 320;
+  spotifyDaemonPort: number;
+  spotifyAuthMode: SpotifyAuthMode;
+  defaultSpotifyCacheEnabled: boolean;
+  defaultSpotifyCacheMaxSizeMb: number;
 }
 
 function getOrCreateSecret(filePath: string, provided: string): string {
@@ -66,11 +94,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = envSchema.parse(env);
   const dataDir = path.resolve(parsed.DATA_DIR);
   const cacheDir = path.join(dataDir, 'cache');
+  const spotifyDir = path.join(dataDir, 'spotify');
+  const spotifyCacheDir = path.join(dataDir, 'spotify-cache');
   const binDir = path.join(dataDir, 'bin');
   const dbPath = path.join(dataDir, 'muse.sqlite');
 
   fs.mkdirSync(cacheDir, { recursive: true });
+  fs.mkdirSync(spotifyDir, { recursive: true });
+  fs.mkdirSync(spotifyCacheDir, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
+
+  const normalizedBitrate: 96 | 160 | 320 =
+    parsed.SPOTIFY_BITRATE === 96 || parsed.SPOTIFY_BITRATE === 160 ? parsed.SPOTIFY_BITRATE : 320;
+  const spotifyEnabled = parseEnvBoolean(parsed.SPOTIFY_ENABLED, process.platform !== 'win32');
+  const defaultSpotifyCacheEnabled = parseEnvBoolean(parsed.SPOTIFY_CACHE_ENABLED, true);
 
   const webPort = parsed.WEB_PORT ?? parsed.SERVER_PORT ?? 3000;
   const webSessionSecret = getOrCreateSecret(
@@ -94,6 +131,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     webPublicUrl: parsed.WEB_PUBLIC_URL.trim().replace(/\/+$/, ''),
     dataDir,
     cacheDir,
+    spotifyDir,
+    spotifyCacheDir,
     binDir,
     dbPath,
     defaultCacheMaxSizeMb: parsed.CACHE_MAX_SIZE_MB,
@@ -102,5 +141,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ytdlpPath: parsed.YTDLP_PATH.trim(),
     ffmpegPath: parsed.FFMPEG_PATH.trim(),
     ytdlpCookiesPath: parsed.YTDLP_COOKIES_PATH.trim(),
+    spotifyEnabled,
+    goLibrespotPath: parsed.GOLIBRESPOT_PATH.trim(),
+    spotifyDeviceName: parsed.SPOTIFY_DEVICE_NAME.trim() || 'Discord Muse',
+    spotifyBitrate: normalizedBitrate,
+    spotifyDaemonPort: parsed.SPOTIFY_DAEMON_PORT,
+    spotifyAuthMode: parsed.SPOTIFY_AUTH_MODE,
+    defaultSpotifyCacheEnabled,
+    defaultSpotifyCacheMaxSizeMb: parsed.SPOTIFY_CACHE_MAX_SIZE_MB,
   };
 }

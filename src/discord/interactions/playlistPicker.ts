@@ -119,8 +119,12 @@ export function buildPlaylistPickerPayload(
       .addSeparatorComponents(createDivider(true));
   }
 
+  const headerTitlePrefix =
+    playlist.source === 'spotify'
+      ? '### 🟢 偵測到 Spotify 播放清單 / 專輯：'
+      : '### 📑 偵測到合輯 / 播放清單：';
   const bodyLines = [
-    `### 📑 偵測到合輯 / 播放清單：${formatMarkdownLink(truncate(playlist.title, 180), playlist.url)}`,
+    `${headerTitlePrefix}${formatMarkdownLink(truncate(playlist.title, 180), playlist.url)}`,
     `共解析到 **${playlist.entries.length}** 首曲目（目前第 **${page + 1} / ${totalPages}** 頁）。`,
     currentEntry
       ? `🔗 連結指向曲目：**#${currentEntry.index + 1} ${truncate(currentEntry.title, 70)}**`

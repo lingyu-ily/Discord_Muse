@@ -71,7 +71,9 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-indigo-400 text-xs font-semibold uppercase tracking-wider mb-1">
               <ListMusic className="h-4 w-4" />
-              偵測到 &amp;list= 合輯 / 播放清單（共 {playlist.entries.length} 首）
+              {playlist.source === 'spotify'
+                ? `偵測到 Spotify 播放清單 / 專輯（共 ${playlist.entries.length} 首）`
+                : `偵測到合輯 / 播放清單（共 ${playlist.entries.length} 首）`}
             </div>
             <h2 className="text-lg font-bold text-white truncate">{playlist.title}</h2>
           </div>

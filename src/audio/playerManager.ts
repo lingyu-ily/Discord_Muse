@@ -4,6 +4,10 @@ import type { GuildPlayerSnapshot } from '../types/music.js';
 import type { BinaryManager } from './binaryManager.js';
 import type { CacheManager, CacheProgressEvent } from './cacheManager.js';
 import { GuildPlayer } from './guildPlayer.js';
+import type {
+  ConnectCastTrackUpdate,
+  SpotifyPlaybackCoordinator,
+} from './spotifyPlayback.js';
 import type { YtDlpService } from './ytdlp.js';
 
 export class PlayerManager extends EventEmitter {
@@ -15,6 +19,7 @@ export class PlayerManager extends EventEmitter {
     private readonly cache: CacheManager,
     private readonly ytdlp: YtDlpService,
     private readonly binaries: BinaryManager,
+    private readonly spotifyPlayback: SpotifyPlaybackCoordinator | null = null,
   ) {
     super();
 
@@ -26,6 +31,36 @@ export class PlayerManager extends EventEmitter {
       }
       this.emit('cacheProgress', evt);
     });
+
+    if (this.spotifyPlayback) {
+      this.spotifyPlayback.on('connectTrack', (update: ConnectCastTrackUpdate) => {
+        this.players.get(update.guildId)?.handleSpotifyConnectTrack(update);
+      });
+      this.spotifyPlayback.on('connectPlaying', ({ guildId }: { guildId: string }) => {
+        this.players.get(guildId)?.handleSpotifyConnectPlaying();
+      });
+      this.spotifyPlayback.on('connectPaused', ({ guildId }: { guildId: string }) => {
+        this.players.get(guildId)?.handleSpotifyConnectPaused();
+      });
+      this.spotifyPlayback.on(
+        'connectSeek',
+        ({ guildId, positionSec }: { guildId: string; positionSec: number }) => {
+          this.players.get(guildId)?.handleSpotifyConnectSeek(positionSec);
+        },
+      );
+      this.spotifyPlayback.on('connectStopped', ({ guildId }: { guildId: string }) => {
+        this.players.get(guildId)?.handleSpotifyConnectStopped();
+      });
+      this.spotifyPlayback.on('connectUnbound', ({ guildId }: { guildId: string }) => {
+        this.players.get(guildId)?.stopSpotifyConnectMode(false);
+      });
+      this.spotifyPlayback.on('connectAutoAttachRequested', ({ guildId }: { guildId: string }) => {
+        const player = this.players.get(guildId);
+        if (player && player.getVoiceChannelId() && !player.isSpotifyConnectActive()) {
+          void player.startSpotifyConnectMode().catch(() => undefined);
+        }
+      });
+    }
 
     // Periodic 1-second tick for playing guilds so web progress bar stays smooth
     this.progressInterval = setInterval(() => {
@@ -42,7 +77,14 @@ export class PlayerManager extends EventEmitter {
   getOrCreate(guildId: string): GuildPlayer {
     let player = this.players.get(guildId);
     if (!player) {
-      player = new GuildPlayer(guildId, this.db, this.cache, this.ytdlp, this.binaries);
+      player = new GuildPlayer(
+        guildId,
+        this.db,
+        this.cache,
+        this.ytdlp,
+        this.binaries,
+        this.spotifyPlayback,
+      );
       player.on('stateUpdate', (snap: GuildPlayerSnapshot) => {
         this.emit('stateUpdate', snap);
       });
@@ -75,6 +117,26 @@ export class PlayerManager extends EventEmitter {
       }
     }
     return keys;
+  }
+
+  /**
+   * Finds a unique idle guild connected to a voice channel whose mode allows Spotify,
+   * used for smart auto-attach when casting directly from the Spotify app.
+   */
+  findAutoAttachSpotifyGuildId(): string | null {
+    const candidates: string[] = [];
+    for (const [guildId, player] of this.players.entries()) {
+      const snap = player.getSnapshot();
+      if (
+        snap.voiceChannelId &&
+        snap.status === 'idle' &&
+        !snap.currentTrack &&
+        (snap.playbackSourceMode === 'spotify' || snap.playbackSourceMode === 'dual')
+      ) {
+        candidates.push(guildId);
+      }
+    }
+    return candidates.length === 1 ? candidates[0] : null;
   }
 
   shutdownAll(): void {

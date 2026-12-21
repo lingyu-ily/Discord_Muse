@@ -7,9 +7,11 @@ import express, { type Express, type Request, type Response } from 'express';
 import { Server as SocketIOServer } from 'socket.io';
 import { z } from 'zod';
 import type { CacheManager } from '../audio/cacheManager.js';
+import type { GoLibrespotManager } from '../audio/goLibrespotManager.js';
 import type { PlayerManager } from '../audio/playerManager.js';
-import { analyzeInputUrl, buildTrackKey } from '../audio/playlistUrl.js';
-import type { YtDlpService } from '../audio/ytdlp.js';
+import { buildTrackKey } from '../audio/playlistUrl.js';
+import type { SpotifyCacheService } from '../audio/spotifyCache.js';
+import { validateQueryForMode, type YtDlpService } from '../audio/ytdlp.js';
 import type { AppConfig } from '../config.js';
 import type { AppDatabase } from '../db/repositories.js';
 import type { DiscordBot } from '../discord/bot.js';
@@ -46,6 +48,8 @@ export interface WebServerDeps {
   bot: Pick<DiscordBot, 'isReady' | 'listGuildSummaries' | 'joinVoiceChannelById'> & {
     client?: { user?: { tag: string; displayAvatarURL?: () => string } | null };
   };
+  spotifyManager?: GoLibrespotManager | null;
+  spotifyCache?: SpotifyCacheService | null;
   staticDir?: string;
 }
 
@@ -80,6 +84,7 @@ const guildSettingsPatchSchema = z.object({
   trackFadeEnabled: z.boolean().optional(),
   trackFadeMode: z.enum(['sequential', 'crossfade']).optional(),
   trackFadeSec: z.number().min(0.5).max(15).optional(),
+  playbackSourceMode: z.enum(['youtube', 'spotify', 'dual']).optional(),
 });
 
 const globalSettingsPatchSchema = z.object({
@@ -91,6 +96,8 @@ const globalSettingsPatchSchema = z.object({
   cacheMaxSizeMb: z.number().int().min(64).max(102400).optional(),
   precacheConcurrency: z.number().int().min(1).max(8).optional(),
   ytdlpCookiesPath: z.string().max(500).optional(),
+  spotifyCacheEnabled: z.boolean().optional(),
+  spotifyCacheMaxSizeMb: z.number().int().min(64).max(102400).optional(),
   webPublicUrl: z
     .string()
     .max(300)
@@ -111,7 +118,19 @@ const enqueueItemSchema = z.object({
 });
 
 export function createWebServer(deps: WebServerDeps) {
-  const { config, db, players, cache, ytdlp, actionLogs, panelManager, presenceManager, bot } = deps;
+  const {
+    config,
+    db,
+    players,
+    cache,
+    ytdlp,
+    actionLogs,
+    panelManager,
+    presenceManager,
+    bot,
+    spotifyManager = null,
+    spotifyCache = null,
+  } = deps;
 
   const authConfig: AuthConfig = {
     adminPassword: config.webAdminPassword,
@@ -315,6 +334,9 @@ export function createWebServer(deps: WebServerDeps) {
   api.use('/guilds/:guildId', requireGuildAccessMiddleware);
   api.use('/global', requireAdminMiddleware);
   api.use('/cache', requireAdminMiddleware);
+  api.use('/spotify/cache', requireAdminMiddleware);
+  api.use('/spotify/restart', requireAdminMiddleware);
+  api.use('/spotify/reset-auth', requireAdminMiddleware);
 
   api.get('/bot', (_req, res) => {
     const user = bot.client?.user;
@@ -391,22 +413,108 @@ export function createWebServer(deps: WebServerDeps) {
     }
     try {
       const actor = getWebActor(res);
-      const analysis = analyzeInputUrl(query);
+      const settings = db.getGuildSettings(req.params.guildId);
+      const { query: resolvedQuery, analysis } = await ytdlp.prepareQuery(query);
+      const modeErr = validateQueryForMode(analysis, settings.playbackSourceMode);
+      if (modeErr) {
+        res.status(400).json({ error: modeErr });
+        return;
+      }
+
       if (analysis.isPlaylist) {
-        const playlist = await ytdlp.inspectPlaylist(query);
+        const playlist = await ytdlp.inspectPlaylist(resolvedQuery);
         res.json({ type: 'playlist', playlist });
         return;
       }
+
+      const requestedSearchSource =
+        req.body?.searchSource === 'spotify' || req.body?.searchSource === 'youtube'
+          ? (req.body.searchSource as 'spotify' | 'youtube')
+          : 'auto';
+
       if (!analysis.isUrl && req.body?.mode === 'search') {
-        const results = await ytdlp.searchTracks(query, 10);
-        res.json({ type: 'search', results });
+        let searchSource: 'youtube' | 'spotify';
+        if (requestedSearchSource === 'auto') {
+          searchSource = settings.playbackSourceMode === 'spotify' ? 'spotify' : 'youtube';
+        } else {
+          if (requestedSearchSource === 'spotify' && settings.playbackSourceMode === 'youtube') {
+            res.status(400).json({
+              error: '目前為 YouTube 模式，請先切換至「Spotify 模式」或「雙模式」才能搜尋 Spotify。',
+            });
+            return;
+          }
+          if (requestedSearchSource === 'youtube' && settings.playbackSourceMode === 'spotify') {
+            res.status(400).json({
+              error: '目前為 Spotify 模式，若需搜尋 YouTube 請切換為「雙模式」。',
+            });
+            return;
+          }
+          searchSource = requestedSearchSource;
+        }
+        const results = await ytdlp.searchTracks(resolvedQuery, 10, searchSource);
+        res.json({ type: 'search', results, source: searchSource });
         return;
       }
-      const track = await ytdlp.resolveSingleTrack(query, actor);
+
+      const track = await ytdlp.resolveSingleTrack(resolvedQuery, actor, {
+        sourceMode:
+          !analysis.isUrl && requestedSearchSource === 'spotify' && settings.playbackSourceMode === 'dual'
+            ? 'spotify'
+            : settings.playbackSourceMode,
+      });
       res.json({ type: 'track', track });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
+  });
+
+  api.post('/guilds/:guildId/spotify/connect', async (req, res) => {
+    const guildId = req.params.guildId;
+    const player = players.getOrCreate(guildId);
+    const voiceChannelId =
+      typeof req.body?.voiceChannelId === 'string' ? req.body.voiceChannelId : '';
+
+    try {
+      const settings = db.getGuildSettings(guildId);
+      if (settings.playbackSourceMode === 'youtube') {
+        res.status(400).json({
+          error: '目前伺服器為 YouTube 模式，請先於「伺服器設定」切換至 Spotify 模式或雙模式。',
+        });
+        return;
+      }
+      if (!player.getVoiceChannelId() && voiceChannelId) {
+        await bot.joinVoiceChannelById(guildId, voiceChannelId);
+      }
+      await player.startSpotifyConnectMode();
+      const actor = getWebActor(res);
+      await actionLogs.log({
+        guildId,
+        actorId: actor.id,
+        actorName: actor.name,
+        source: 'web',
+        action: '開啟 Spotify Connect 投放',
+        details: '從網頁後台開啟 Spotify Connect 投放模式',
+      });
+      res.json({ ok: true, state: player.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  api.post('/guilds/:guildId/spotify/disconnect', async (req, res) => {
+    const guildId = req.params.guildId;
+    const player = players.getOrCreate(guildId);
+    player.stopSpotifyConnectMode(true);
+    const actor = getWebActor(res);
+    await actionLogs.log({
+      guildId,
+      actorId: actor.id,
+      actorName: actor.name,
+      source: 'web',
+      action: '關閉 Spotify Connect 投放',
+      details: '從網頁後台關閉 Spotify Connect 投放模式',
+    });
+    res.json({ ok: true, state: player.getSnapshot() });
   });
 
   api.post('/guilds/:guildId/player/enqueue', async (req, res) => {
@@ -946,16 +1054,126 @@ export function createWebServer(deps: WebServerDeps) {
     res.json(db.getGlobalSettings());
   });
 
-  api.put('/global/settings', (req, res) => {
+  api.put('/global/settings', async (req, res) => {
     const parsed = globalSettingsPatchSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: '全域設定格式錯誤。', issues: parsed.error.issues });
       return;
     }
+    const prev = db.getGlobalSettings();
     const updated = db.updateGlobalSettings(parsed.data);
     presenceManager.refreshAll();
     cache.enforceQuota();
+
+    const spotifyCacheChanged =
+      prev.spotifyCacheEnabled !== updated.spotifyCacheEnabled ||
+      prev.spotifyCacheMaxSizeMb !== updated.spotifyCacheMaxSizeMb;
+    if (spotifyCacheChanged && spotifyManager) {
+      void spotifyManager.applyCacheSettings().catch(() => undefined);
+    }
+
     res.json(updated);
+  });
+
+  // Spotify engine status, auth management, and independent Spotify cache endpoints
+  api.get('/spotify/status', (_req, res) => {
+    const session = getWebSession(res);
+    const isAdmin = session?.scope === 'admin';
+    if (!spotifyManager) {
+      res.json({
+        enabled: false,
+        supportedPlatform: process.platform === 'linux' || process.platform === 'darwin',
+        state: 'disabled',
+        deviceName: config.spotifyDeviceName,
+        authMode: config.spotifyAuthMode,
+        bitrate: config.spotifyBitrate,
+        pairingUrl: null,
+        pairingCode: null,
+        accountUsername: null,
+        lastError: null,
+        activeGuildId: null,
+        activeMode: 'idle',
+      });
+      return;
+    }
+    const st = spotifyManager.getStatus();
+    res.json({
+      ...st,
+      pairingUrl: isAdmin ? st.pairingUrl : null,
+      pairingCode: isAdmin ? st.pairingCode : null,
+    });
+  });
+
+  api.post('/spotify/restart', async (_req, res) => {
+    if (!spotifyManager) {
+      res.status(400).json({ error: 'Spotify 直連模組未啟用。' });
+      return;
+    }
+    try {
+      await spotifyManager.restart();
+      res.json({ ok: true, status: spotifyManager.getStatus() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  api.post('/spotify/reset-auth', async (_req, res) => {
+    if (!spotifyManager) {
+      res.status(400).json({ error: 'Spotify 直連模組未啟用。' });
+      return;
+    }
+    try {
+      await spotifyManager.resetCredentials();
+      res.json({ ok: true, status: spotifyManager.getStatus() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  api.get('/spotify/cache', (_req, res) => {
+    if (!spotifyCache) {
+      const globalSettings = db.getGlobalSettings();
+      res.json({
+        enabled: globalSettings.spotifyCacheEnabled,
+        cacheDir: config.spotifyCacheDir,
+        totalBytes: 0,
+        maxBytes: globalSettings.spotifyCacheMaxSizeMb * 1024 * 1024,
+        fileCount: 0,
+        entries: [],
+      });
+      return;
+    }
+    res.json(spotifyCache.getStats());
+  });
+
+  api.post('/spotify/cache/clear', async (_req, res) => {
+    if (!spotifyCache) {
+      res.status(400).json({ error: 'Spotify 快取服務未初始化。' });
+      return;
+    }
+    try {
+      const wasRunning = Boolean(spotifyManager?.isReady());
+      const result = await spotifyCache.clearCache({
+        beforeClear: async () => {
+          if (spotifyManager && wasRunning) {
+            await spotifyManager.stop();
+          }
+        },
+        afterClear: async () => {
+          if (spotifyManager && wasRunning) {
+            void spotifyManager.start();
+          }
+        },
+      });
+      res.json({
+        ok: true,
+        ...result,
+        freedFormatted: formatBytes(result.freedBytes),
+        stats: spotifyCache.getStats(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
   });
 
   api.get('/cache', (_req, res) => {

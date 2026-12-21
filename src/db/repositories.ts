@@ -13,6 +13,7 @@ import type {
   GuildSettings,
   LoopMode,
   LoudnessInfo,
+  PlaybackSourceMode,
   RpcActivityType,
   Track,
   TrackFadeMode,
@@ -37,6 +38,8 @@ export interface DatabaseDefaults {
   emptyChannelTimeoutSec?: number;
   ytdlpCookiesPath?: string;
   webPublicUrl?: string;
+  spotifyCacheEnabled?: boolean;
+  spotifyCacheMaxSizeMb?: number;
 }
 
 export class AppDatabase {
@@ -51,19 +54,25 @@ export class AppDatabase {
       emptyChannelTimeoutSec: defaults.emptyChannelTimeoutSec ?? 180,
       ytdlpCookiesPath: defaults.ytdlpCookiesPath ?? '',
       webPublicUrl: (defaults.webPublicUrl ?? '').trim().replace(/\/+$/, ''),
+      spotifyCacheEnabled: defaults.spotifyCacheEnabled ?? true,
+      spotifyCacheMaxSizeMb: defaults.spotifyCacheMaxSizeMb ?? 1024,
     };
 
     // Seed global_settings row once using env/egg defaults on fresh database
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO global_settings (id, cache_max_size_mb, precache_concurrency, ytdlp_cookies_path, web_public_url)
-         VALUES (1, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO global_settings (
+          id, cache_max_size_mb, precache_concurrency, ytdlp_cookies_path, web_public_url,
+          spotify_cache_enabled, spotify_cache_max_size_mb
+        ) VALUES (1, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         this.defaults.cacheMaxSizeMb,
         this.defaults.precacheConcurrency,
         this.defaults.ytdlpCookiesPath,
         this.defaults.webPublicUrl,
+        this.defaults.spotifyCacheEnabled ? 1 : 0,
+        this.defaults.spotifyCacheMaxSizeMb,
       );
   }
 
@@ -88,6 +97,13 @@ export class AppDatabase {
       precacheConcurrency: Number(row.precache_concurrency ?? this.defaults.precacheConcurrency),
       ytdlpCookiesPath: String(row.ytdlp_cookies_path ?? ''),
       webPublicUrl: String(row.web_public_url ?? ''),
+      spotifyCacheEnabled:
+        row.spotify_cache_enabled === undefined
+          ? this.defaults.spotifyCacheEnabled
+          : Boolean(row.spotify_cache_enabled),
+      spotifyCacheMaxSizeMb: Number(
+        row.spotify_cache_max_size_mb ?? this.defaults.spotifyCacheMaxSizeMb,
+      ),
     };
   }
 
@@ -106,7 +122,9 @@ export class AppDatabase {
           cache_max_size_mb = ?,
           precache_concurrency = ?,
           ytdlp_cookies_path = ?,
-          web_public_url = ?
+          web_public_url = ?,
+          spotify_cache_enabled = ?,
+          spotify_cache_max_size_mb = ?
         WHERE id = 1`,
       )
       .run(
@@ -119,6 +137,8 @@ export class AppDatabase {
         Math.max(1, Math.min(8, Math.round(next.precacheConcurrency))),
         next.ytdlpCookiesPath,
         normalizedPublicUrl,
+        next.spotifyCacheEnabled ? 1 : 0,
+        Math.max(64, Math.min(102400, Math.round(next.spotifyCacheMaxSizeMb))),
       );
     return this.getGlobalSettings();
   }
@@ -201,6 +221,10 @@ export class AppDatabase {
         row.track_fade_enabled === undefined ? false : Boolean(row.track_fade_enabled),
       trackFadeMode: row.track_fade_mode === 'crossfade' ? 'crossfade' : 'sequential',
       trackFadeSec: Number(row.track_fade_sec ?? 3.0),
+      playbackSourceMode:
+        row.playback_source_mode === 'spotify' || row.playback_source_mode === 'dual'
+          ? (row.playback_source_mode as PlaybackSourceMode)
+          : 'youtube',
     };
   }
 
@@ -211,6 +235,10 @@ export class AppDatabase {
       next.defaultPlaylistMode === 'sequential' ? 'sequential' : 'shuffle';
     const safeTrackFadeMode: TrackFadeMode =
       next.trackFadeMode === 'crossfade' ? 'crossfade' : 'sequential';
+    const safePlaybackSourceMode: PlaybackSourceMode =
+      next.playbackSourceMode === 'spotify' || next.playbackSourceMode === 'dual'
+        ? next.playbackSourceMode
+        : 'youtube';
     const clampTenths = (value: number, min: number, max: number, fallback: number): number => {
       if (!Number.isFinite(value)) return fallback;
       const clamped = Math.max(min, Math.min(max, value));
@@ -249,7 +277,8 @@ export class AppDatabase {
           pause_fade_sec = ?,
           track_fade_enabled = ?,
           track_fade_mode = ?,
-          track_fade_sec = ?
+          track_fade_sec = ?,
+          playback_source_mode = ?
         WHERE guild_id = ?`,
       )
       .run(
@@ -284,6 +313,7 @@ export class AppDatabase {
         next.trackFadeEnabled ? 1 : 0,
         safeTrackFadeMode,
         clampTenths(Number(next.trackFadeSec), 0.5, 15.0, 3.0),
+        safePlaybackSourceMode,
         guildId,
       );
     return this.getGuildSettings(guildId);

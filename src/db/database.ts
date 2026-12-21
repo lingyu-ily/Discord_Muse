@@ -18,7 +18,9 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       cache_max_size_mb INTEGER NOT NULL DEFAULT 2048,
       precache_concurrency INTEGER NOT NULL DEFAULT 2,
       ytdlp_cookies_path TEXT NOT NULL DEFAULT '',
-      web_public_url TEXT NOT NULL DEFAULT ''
+      web_public_url TEXT NOT NULL DEFAULT '',
+      spotify_cache_enabled INTEGER NOT NULL DEFAULT 1,
+      spotify_cache_max_size_mb INTEGER NOT NULL DEFAULT 1024
     );
 
     CREATE TABLE IF NOT EXISTS guild_settings (
@@ -53,7 +55,8 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
       pause_fade_sec REAL NOT NULL DEFAULT 0.8,
       track_fade_enabled INTEGER NOT NULL DEFAULT 0,
       track_fade_mode TEXT NOT NULL DEFAULT 'sequential',
-      track_fade_sec REAL NOT NULL DEFAULT 3.0
+      track_fade_sec REAL NOT NULL DEFAULT 3.0,
+      playback_source_mode TEXT NOT NULL DEFAULT 'youtube'
     );
 
     CREATE TABLE IF NOT EXISTS guild_default_playlists (
@@ -127,6 +130,12 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
   if (!globalCols.some((c) => c.name === 'web_public_url')) {
     db.exec("ALTER TABLE global_settings ADD COLUMN web_public_url TEXT NOT NULL DEFAULT ''");
   }
+  if (!globalCols.some((c) => c.name === 'spotify_cache_enabled')) {
+    db.exec('ALTER TABLE global_settings ADD COLUMN spotify_cache_enabled INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!globalCols.some((c) => c.name === 'spotify_cache_max_size_mb')) {
+    db.exec('ALTER TABLE global_settings ADD COLUMN spotify_cache_max_size_mb INTEGER NOT NULL DEFAULT 1024');
+  }
 
   const guildCols = db
     .prepare('PRAGMA table_info(guild_settings)')
@@ -191,6 +200,11 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
   if (!guildCols.some((c) => c.name === 'track_fade_sec')) {
     db.exec(
       'ALTER TABLE guild_settings ADD COLUMN track_fade_sec REAL NOT NULL DEFAULT 3.0',
+    );
+  }
+  if (!guildCols.some((c) => c.name === 'playback_source_mode')) {
+    db.exec(
+      "ALTER TABLE guild_settings ADD COLUMN playback_source_mode TEXT NOT NULL DEFAULT 'youtube'",
     );
   }
 

@@ -3,8 +3,35 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BinaryManager } from './binaryManager.js';
-import { analyzeInputUrl, buildTrackKey } from './playlistUrl.js';
-import type { PlaylistEntry, PlaylistInspection, Track } from '../types/music.js';
+import { analyzeInputUrl, buildTrackKey, type UrlAnalysis } from './playlistUrl.js';
+import { SpotifyService } from './spotify.js';
+import type { PlaybackSourceMode, PlaylistEntry, PlaylistInspection, Track } from '../types/music.js';
+
+export function validateQueryForMode(
+  analysis: UrlAnalysis,
+  mode: PlaybackSourceMode,
+): string | null {
+  if (mode === 'youtube' && analysis.source === 'spotify') {
+    return '目前伺服器為「YouTube 模式」，不支援 Spotify 連結。請先至 `/settings playback`、快速設定面板或網頁「伺服器設定」切換為「Spotify 模式」或「雙模式」。';
+  }
+  if (mode === 'spotify' && analysis.isUrl && analysis.source !== 'spotify') {
+    return '目前伺服器為「Spotify 模式」，僅支援 Spotify 連結或關鍵字搜尋。若需同時播放 YouTube 等其他來源，請至設定切換為「雙模式」。';
+  }
+  return null;
+}
+
+export function isTrackAllowedInMode(
+  track: Pick<Track, 'source' | 'url' | 'trackKey'>,
+  mode: PlaybackSourceMode,
+): boolean {
+  const isSpotify =
+    track.source.toLowerCase() === 'spotify' ||
+    track.trackKey.startsWith('sp_') ||
+    analyzeInputUrl(track.url).source === 'spotify';
+  if (mode === 'youtube') return !isSpotify;
+  if (mode === 'spotify') return isSpotify;
+  return true;
+}
 
 interface YtdlpJson {
   id?: string;
@@ -24,10 +51,25 @@ interface YtdlpJson {
 }
 
 export class YtDlpService {
+  private readonly spotify: SpotifyService;
+
   constructor(
     private readonly binaries: BinaryManager,
     private readonly getCookiesPath: () => string,
-  ) {}
+    spotify?: SpotifyService,
+  ) {
+    this.spotify = spotify ?? new SpotifyService();
+  }
+
+  async prepareQuery(rawInput: string): Promise<{ query: string; analysis: UrlAnalysis }> {
+    const trimmed = rawInput.trim();
+    const initial = analyzeInputUrl(trimmed);
+    if (initial.source === 'spotify' && initial.needsRedirect) {
+      const expanded = await this.spotify.expandShortUrl(trimmed);
+      return { query: expanded, analysis: analyzeInputUrl(expanded) };
+    }
+    return { query: initial.isUrl ? initial.normalizedUrl : trimmed, analysis: initial };
+  }
 
   private buildCommonArgs(): string[] {
     const args = ['--no-warnings', '--ignore-errors'];
@@ -106,13 +148,26 @@ export class YtDlpService {
   }
 
   async inspectPlaylist(url: string, maxItems = 150): Promise<PlaylistInspection> {
-    const analysis = analyzeInputUrl(url);
+    const { query, analysis } = await this.prepareQuery(url);
+    if (analysis.source === 'spotify') {
+      if (
+        !analysis.spotifyType ||
+        analysis.spotifyType === 'track' ||
+        analysis.spotifyType === 'episode' ||
+        analysis.spotifyType === 'short' ||
+        !analysis.listId
+      ) {
+        throw new Error('此連結不是有效的 Spotify 專輯、播放清單、藝人或節目連結。');
+      }
+      return this.spotify.inspectCollection(analysis.spotifyType, analysis.listId, maxItems);
+    }
+
     const data = await this.runJson([
       '--flat-playlist',
       '--dump-single-json',
       '--playlist-end',
       String(maxItems),
-      url,
+      query,
     ], 60_000);
 
     const rawEntries = Array.isArray(data.entries) ? data.entries.filter(Boolean) : [];
@@ -160,11 +215,39 @@ export class YtDlpService {
   async resolveSingleTrack(
     queryOrUrl: string,
     requester: { id: string; name: string },
+    options: { sourceMode?: PlaybackSourceMode } = {},
   ): Promise<Track> {
-    const analysis = analyzeInputUrl(queryOrUrl);
+    const { query, analysis } = await this.prepareQuery(queryOrUrl);
+    if (analysis.source === 'spotify') {
+      return this.spotify.resolveSingleTrack(query, requester);
+    }
+
+    if (!analysis.isUrl && options.sourceMode === 'spotify') {
+      const results = await this.spotify.searchTracks(query, 1);
+      const top = results[0];
+      if (!top) {
+        throw new Error(`在 Spotify 曲庫中找不到「${query}」的相關曲目。`);
+      }
+      return {
+        id: crypto.randomUUID(),
+        trackKey: top.trackKey,
+        title: top.title,
+        author: top.author,
+        url: top.url,
+        durationSec: top.durationSec,
+        thumbnail: top.thumbnail,
+        source: 'spotify',
+        requesterId: requester.id,
+        requesterName: requester.name,
+        addedAt: Date.now(),
+        cacheState: 'idle',
+        cacheProgress: 0,
+      };
+    }
+
     const target = analysis.isUrl
       ? analysis.singleVideoUrl || analysis.normalizedUrl
-      : `ytsearch1:${queryOrUrl.trim()}`;
+      : `ytsearch1:${query.trim()}`;
 
     const data = await this.runJson(['--no-playlist', '--dump-single-json', target]);
     const item =
@@ -200,7 +283,15 @@ export class YtDlpService {
     };
   }
 
-  async searchTracks(query: string, limit = 10): Promise<PlaylistEntry[]> {
+  async searchTracks(
+    query: string,
+    limit = 10,
+    source: 'youtube' | 'spotify' = 'youtube',
+  ): Promise<PlaylistEntry[]> {
+    if (source === 'spotify') {
+      return this.spotify.searchTracks(query, limit);
+    }
+
     const safeLimit = Math.max(1, Math.min(20, limit));
     const data = await this.runJson([
       '--flat-playlist',

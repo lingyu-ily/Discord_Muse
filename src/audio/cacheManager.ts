@@ -5,6 +5,11 @@ import type { AppDatabase } from '../db/repositories.js';
 import type { CacheEntry, CacheState, Track } from '../types/music.js';
 import { measureFileLoudness } from './audioFilters.js';
 import type { BinaryManager } from './binaryManager.js';
+import { isSpotifyTrackUrl } from './playlistUrl.js';
+
+function isSpotifyCacheExcluded(track: Pick<Track, 'trackKey' | 'url'>): boolean {
+  return track.trackKey.startsWith('sp_') || isSpotifyTrackUrl(track.url);
+}
 
 export interface AudioDownloader {
   downloadAudio(
@@ -119,6 +124,10 @@ export class CacheManager extends EventEmitter {
 
     for (let i = 0; i < tracks.length; i++) {
       const track = tracks[i];
+      if (isSpotifyCacheExcluded(track)) {
+        // Spotify audio caching is managed separately in data/spotify-cache/ by go-librespot
+        continue;
+      }
       if (this.getCachedEntry(track.trackKey)) {
         this.emitProgress(track.trackKey, 'cached', 100);
         continue;
@@ -143,6 +152,9 @@ export class CacheManager extends EventEmitter {
     track: Pick<Track, 'trackKey' | 'url' | 'title' | 'author' | 'durationSec' | 'thumbnail'>,
     timeoutMs = 20_000,
   ): Promise<CacheEntry | null> {
+    if (isSpotifyCacheExcluded(track)) {
+      return null;
+    }
     const existing = this.getCachedEntry(track.trackKey);
     if (existing) {
       this.touchCachedEntry(track.trackKey);
