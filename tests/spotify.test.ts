@@ -241,7 +241,11 @@ test('parseSpotifyEmbedTrackHtml & parseSpotifyEmbedCollectionHtml parse metadat
   assert.equal(inspection.entries[0].author, 'Artist A, Artist B');
   assert.equal(inspection.entries[0].trackKey, 'sp_1111111111111111111111');
   assert.equal(inspection.entries[1].index, 1);
-  assert.equal(inspection.entries[1].thumbnail, 'https://i.scdn.co/image/cover');
+  // Playlist entries without per-track art remain null before per-track oEmbed enrichment (albums share cover)
+  assert.equal(inspection.entries[1].thumbnail, null);
+
+  const albumInspection = parseSpotifyEmbedCollectionHtml(plHtml, 'album', '1DFixLWuPkv3KT3TnV35m3');
+  assert.equal(albumInspection.entries[0].thumbnail, 'https://i.scdn.co/image/cover');
 });
 
 test('SpotifyService expands short links, uses go-librespot context tracks & catalog search', async () => {
@@ -302,6 +306,55 @@ test('SpotifyService expands short links, uses go-librespot context tracks & cat
   assert.equal(searchRes.length, 1);
   assert.equal(searchRes[0].title, 'Match for Knights of Cydonia');
   assert.equal(searchRes[0].trackKey, 'sp_7ouMYWpwJ422jRcDASZB7P');
+
+  // Embed playlist fallback enriches each track with its own album cover via oEmbed instead of playlist cover
+  const embedPlaylistPayload = {
+    props: {
+      pageProps: {
+        state: {
+          data: {
+            entity: {
+              name: 'Playlist With Cover',
+              coverArt: { sources: [{ url: 'https://i.scdn.co/image/playlist_cover', width: 640 }] },
+              trackList: [
+                { uri: 'spotify:track:1111111111111111111111', title: 'Song A', subtitle: 'A', duration: 180000 },
+                { uri: 'spotify:track:2222222222222222222222', title: 'Song B', subtitle: 'B', duration: 200000 },
+              ],
+            },
+          },
+        },
+      },
+    },
+  };
+  const spEmbedOnly = new SpotifyService({
+    isClientReady: () => false,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/embed/playlist/')) {
+        return new Response(
+          `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify(embedPlaylistPayload)}</script>`,
+          { status: 200, headers: { 'content-type': 'text/html' } },
+        );
+      }
+      if (url.includes('1111111111111111111111')) {
+        return new Response(JSON.stringify({ thumbnail_url: 'https://i.scdn.co/image/song_a_cover' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('2222222222222222222222')) {
+        return new Response(JSON.stringify({ thumbnail_url: 'https://i.scdn.co/image/song_b_cover' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch,
+  });
+
+  const enrichedPl = await spEmbedOnly.inspectCollection('playlist', '37i9dQZF1DXcBWIGoYBM5M');
+  assert.equal(enrichedPl.entries[0].thumbnail, 'https://i.scdn.co/image/song_a_cover');
+  assert.equal(enrichedPl.entries[1].thumbnail, 'https://i.scdn.co/image/song_b_cover');
 });
 
 test('go-librespot YAML config generator, device_auth log parser, and REST client work properly', async () => {

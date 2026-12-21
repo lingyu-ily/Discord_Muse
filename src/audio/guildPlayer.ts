@@ -34,6 +34,7 @@ import {
 import { isSpotifyTrackUrl } from './playlistUrl.js';
 import type {
   ConnectCastTrackUpdate,
+  QueueTrackMetadataUpdate,
   SpotifyLiveStreamHandle,
   SpotifyPlaybackCoordinator,
 } from './spotifyPlayback.js';
@@ -458,6 +459,22 @@ export class GuildPlayer extends EventEmitter {
     this.connectPositionUpdatedAt = 0;
     this.status = 'idle';
     this.emitState();
+  }
+
+  handleSpotifyQueueTrackMetadata(update: QueueTrackMetadataUpdate): void {
+    if (!this.currentTrack || this.currentTrack.trackKey !== update.trackKey) return;
+    let changed = false;
+    if (update.thumbnail && this.currentTrack.thumbnail !== update.thumbnail) {
+      this.currentTrack.thumbnail = update.thumbnail;
+      changed = true;
+    }
+    if (update.durationSec > 0 && this.currentTrack.durationSec === 0) {
+      this.currentTrack.durationSec = update.durationSec;
+      changed = true;
+    }
+    if (changed) {
+      this.emitState();
+    }
   }
 
   private hasEnabledDefaultPlaylist(): boolean {

@@ -6,6 +6,7 @@ import type { CacheManager, CacheProgressEvent } from './cacheManager.js';
 import { GuildPlayer } from './guildPlayer.js';
 import type {
   ConnectCastTrackUpdate,
+  QueueTrackMetadataUpdate,
   SpotifyPlaybackCoordinator,
 } from './spotifyPlayback.js';
 import type { YtDlpService } from './ytdlp.js';
@@ -50,6 +51,9 @@ export class PlayerManager extends EventEmitter {
       );
       this.spotifyPlayback.on('connectStopped', ({ guildId }: { guildId: string }) => {
         this.players.get(guildId)?.handleSpotifyConnectStopped();
+      });
+      this.spotifyPlayback.on('queueTrackMetadata', (update: QueueTrackMetadataUpdate) => {
+        this.players.get(update.guildId)?.handleSpotifyQueueTrackMetadata(update);
       });
       this.spotifyPlayback.on('connectUnbound', ({ guildId }: { guildId: string }) => {
         this.players.get(guildId)?.stopSpotifyConnectMode(false);

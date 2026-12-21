@@ -23,6 +23,13 @@ export interface ConnectCastTrackUpdate {
   positionSec: number;
 }
 
+export interface QueueTrackMetadataUpdate {
+  guildId: string;
+  trackKey: string;
+  thumbnail: string | null;
+  durationSec: number;
+}
+
 export interface SpotifyCoordinatorDeps {
   db: AppDatabase;
   client: Pick<
@@ -413,6 +420,24 @@ export class SpotifyPlaybackCoordinator extends EventEmitter {
       ) {
         if (evtUri === this.activeTrackUri) {
           this.activeTrackStarted = true;
+          if (evt.type === 'metadata') {
+            const match = evtUri.match(/^spotify:(?:track|episode):([A-Za-z0-9]{22})$/i);
+            const albumCover =
+              typeof data.album_cover_url === 'string' && data.album_cover_url.trim()
+                ? data.album_cover_url.trim()
+                : null;
+            const durMs = Number(data.duration ?? 0);
+            const durationSec =
+              Number.isFinite(durMs) && durMs > 0 ? Math.floor(durMs / 1000) : 0;
+            if (match && (albumCover || durationSec > 0)) {
+              this.emit('queueTrackMetadata', {
+                guildId: this.activeGuildId,
+                trackKey: `sp_${match[1]}`,
+                thumbnail: albumCover,
+                durationSec,
+              } satisfies QueueTrackMetadataUpdate);
+            }
+          }
         } else if (this.activeTrackStarted) {
           // go-librespot moved away from our active track to another context track -> end current stream cleanly
           this.teardownActiveStream(true);

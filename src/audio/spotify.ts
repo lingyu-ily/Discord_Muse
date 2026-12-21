@@ -165,7 +165,8 @@ export function parseSpotifyEmbedCollectionHtml(
       expectedType === 'artist' ? collectionTitle : '未知藝人',
     );
     const durationSec = normalizeDurationSec(item.duration ?? item.durationMs ?? item.duration_ms);
-    const itemThumb = pickBestImageUrl(item) ?? collectionThumb;
+    // Albums genuinely share one cover art across tracks; playlists/artists should keep null until per-track enrichment
+    const itemThumb = pickBestImageUrl(item) ?? (expectedType === 'album' ? collectionThumb : null);
 
     entries.push({
       index: entries.length,
@@ -188,6 +189,15 @@ export function parseSpotifyEmbedCollectionHtml(
     totalCount: entries.length,
     entries,
   };
+}
+
+export function extractSpotifyEmbedCollectionThumbnail(html: string): string | null {
+  try {
+    const entity = extractEntityFromEmbedHtml(html);
+    return pickBestImageUrl(entity);
+  } catch {
+    return null;
+  }
 }
 
 export function mapContextTrackToPlaylistEntry(
@@ -225,11 +235,80 @@ export class SpotifyService {
   private readonly fetchImpl: typeof fetch;
   private readonly client: Pick<GoLibrespotClient, 'getContextTracks' | 'searchTracks'> | null;
   private readonly isClientReady: () => boolean;
+  private readonly trackThumbnailCache = new Map<string, string>();
 
   constructor(options: SpotifyServiceOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.client = options.client ?? null;
     this.isClientReady = options.isClientReady ?? (() => Boolean(this.client));
+  }
+
+  private async fetchTrackThumbnailViaOembed(trackKey: string, trackUrl: string): Promise<string | null> {
+    const cached = this.trackThumbnailCache.get(trackKey);
+    if (cached) return cached;
+
+    try {
+      const res = await this.fetchImpl(
+        `https://open.spotify.com/oembed?url=${encodeURIComponent(trackUrl)}`,
+        {
+          headers: { 'User-Agent': BROWSER_USER_AGENT },
+          signal: AbortSignal.timeout(3_500),
+        },
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as { thumbnail_url?: string };
+      if (typeof data.thumbnail_url === 'string' && data.thumbnail_url.trim().length > 0) {
+        const url = data.thumbnail_url.trim();
+        if (this.trackThumbnailCache.size > 2000) {
+          this.trackThumbnailCache.clear();
+        }
+        this.trackThumbnailCache.set(trackKey, url);
+        return url;
+      }
+    } catch {
+      // ignore individual oEmbed failures
+    }
+    return null;
+  }
+
+  /**
+   * Concurrently enriches missing per-track album covers via Spotify's lightweight oEmbed endpoint
+   * within a bounded total time budget so playlists show each song's own cover art instead of the playlist cover.
+   */
+  private async enrichMissingEntryThumbnails(
+    entries: PlaylistEntry[],
+    fallbackThumb: string | null = null,
+    budgetMs = 5_000,
+    concurrency = 8,
+  ): Promise<PlaylistEntry[]> {
+    const missing = entries.filter((e) => !e.thumbnail);
+    if (missing.length === 0) return entries;
+
+    const deadline = Date.now() + budgetMs;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < missing.length && Date.now() < deadline) {
+        const entry = missing[cursor++];
+        if (!entry) break;
+        const thumb = await this.fetchTrackThumbnailViaOembed(entry.trackKey, entry.url);
+        if (thumb) {
+          entry.thumbnail = thumb;
+        }
+      }
+    };
+
+    const workerCount = Math.min(concurrency, missing.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    if (fallbackThumb) {
+      for (const entry of entries) {
+        if (!entry.thumbnail) {
+          entry.thumbnail = fallbackThumb;
+        }
+      }
+    }
+    return entries;
   }
 
   /**
@@ -383,6 +462,10 @@ export class SpotifyService {
             // keep default title
           }
 
+          if (type !== 'album') {
+            await this.enrichMissingEntryThumbnails(mapped, null);
+          }
+
           return {
             id,
             title,
@@ -412,7 +495,12 @@ export class SpotifyService {
     }
 
     const html = await res.text();
-    return parseSpotifyEmbedCollectionHtml(html, type, id, maxItems);
+    const inspection = parseSpotifyEmbedCollectionHtml(html, type, id, maxItems);
+    if (type !== 'album') {
+      const collectionThumb = extractSpotifyEmbedCollectionThumbnail(html);
+      await this.enrichMissingEntryThumbnails(inspection.entries, collectionThumb);
+    }
+    return inspection;
   }
 
   async searchTracks(query: string, limit = 10): Promise<PlaylistEntry[]> {
