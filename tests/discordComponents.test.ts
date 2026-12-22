@@ -243,17 +243,18 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     assert.ok(thumbCheck.customIds.has('player:join'));
 
     // 3. Playing control panel WITHOUT thumbnail -> avoids accessory-less Section
+    const playingNoThumbSnap = {
+      ...player.getSnapshot(),
+      humanCount: 1,
+      status: 'playing' as const,
+      voiceChannelId: 'vc1',
+      voiceChannelName: 'Music',
+      currentTrack: makeTrack(0, null),
+      positionSec: 45,
+      durationSec: 180,
+    };
     const playingNoThumb = renderPlayerPanel(
-      {
-        ...player.getSnapshot(),
-        humanCount: 1,
-        status: 'playing',
-        voiceChannelId: 'vc1',
-        voiceChannelName: 'Music',
-        currentTrack: makeTrack(0, null),
-        positionSec: 45,
-        durationSec: 180,
-      },
+      playingNoThumbSnap,
       settings,
       { isControlChannel: false },
     );
@@ -261,6 +262,27 @@ test('Discord Components V2 payloads adhere to Discord API limits and unique cus
     assert.equal(noThumbCheck.hasSection, false, 'Playing panel without thumbnail must not render Section without accessory');
     assert.equal(noThumbCheck.customIds.size, 10);
     assert.equal(noThumbCheck.customIds.has('player:join'), false);
+
+    const noThumbLines = noThumbCheck.allText.split('\n');
+    assert.ok(
+      noThumbLines.includes('**作者**：Artist｜**點歌者**：Tester'),
+      'Playing panel should render author and requester separated by ｜ without spaces',
+    );
+    assert.ok(
+      !noThumbCheck.allText.includes('　｜') && !noThumbCheck.allText.includes('｜　'),
+      'Playing panel should not contain full-width spaces around ｜',
+    );
+    const paramLineIndex = noThumbLines.indexOf(
+      `音源：**YouTube 模式**｜音量：**${playingNoThumbSnap.volume}%**｜循環：**關閉**`,
+    );
+    assert.ok(
+      paramLineIndex >= 0,
+      'Playing panel should render compact playback parameters without spaces around ｜',
+    );
+    assert.ok(
+      noThumbLines[paramLineIndex + 1]?.startsWith('預設清單：**'),
+      'Playing panel should render default playlist parameter on the next line',
+    );
 
     // 4. Ephemeral queue manager across empty, single-page, and multi-page queues
     assertValidV2Payload(buildEphemeralQueueManagerPayload(players, guildId, 0));

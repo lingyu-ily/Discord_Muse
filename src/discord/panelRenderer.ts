@@ -75,7 +75,7 @@ export function renderPlayerPanel(
     const headerLines = [
       `-# ${statusLabel}${snap.playingDefaultPlaylist ? ' • 📻 預設播放清單' : ''} • ${snap.voiceChannelName ?? '未連線語音頻道'}`,
       `### ${formatTrackLink(track.title, track.url, 200)}`,
-      `**作者**：${truncate(track.author, 80)}　｜　**點歌者**：${truncate(track.requesterName, 40)}`,
+      `**作者**：${truncate(track.author, 80)}｜**點歌者**：${truncate(track.requesterName, 40)}`,
       timeText,
     ];
 
@@ -142,7 +142,8 @@ export function renderPlayerPanel(
       createTextDisplay(
         [
           '**🎛️ 播放參數**',
-          `音源：**${SOURCE_MODE_LABELS[snap.playbackSourceMode]}**　｜　音量：**${snap.volume}%**　｜　循環：**${LOOP_LABELS[snap.loopMode]}**　｜　預設清單：**${escapeMarkdown(snap.activeDefaultPlaylistName)} • ${defaultSummary}**`,
+          `音源：**${SOURCE_MODE_LABELS[snap.playbackSourceMode]}**｜音量：**${snap.volume}%**｜循環：**${LOOP_LABELS[snap.loopMode]}**`,
+          `預設清單：**${escapeMarkdown(snap.activeDefaultPlaylistName)} • ${defaultSummary}**`,
         ].join('\n'),
       ),
     )
