@@ -20,7 +20,9 @@ export const SPOTIFY_AUDIO_IV = Buffer.from('72e067fbddcbcf77ebe8bc643f630d93', 
 export const DEFAULT_SPOTIFY_CLIENT_ID = '65b708073fc0480ea92a077233ca87bd';
 export const DEFAULT_SPOTIFY_REDIRECT_URI = 'http://127.0.0.1:8898/login';
 const SPOTIFY_OGG_MAGIC = Buffer.from('OggS', 'ascii');
+const VORBIS_IDENT_MAGIC = Buffer.from('\x01vorbis', 'binary');
 const SPOTIFY_OGG_DEFAULT_HEADER_OFFSET = 0xa7; // 167 bytes
+const SPOTIFY_OGG_PREFIX_PROBE_BYTES = 4096;
 
 const SPOTIFY_OAUTH_SCOPES = [
   'streaming',
@@ -129,17 +131,76 @@ export function parseOAuthCallbackInput(rawInput: string): { code: string; state
 }
 
 /**
- * Strips Spotify's custom ~167-byte OGG header before the first standard `OggS` capture pattern.
+ * Locates the start of the real Ogg Vorbis BOS page in a decrypted Spotify OGG stream.
+ *
+ * IMPORTANT: Spotify prepends a custom 167-byte (`0xa7`) placeholder Ogg page at offset 0
+ * whose first 4 bytes are ALSO `OggS` (carrying ReplayGain/metadata rather than Vorbis audio).
+ * We must search starting at `0xa7` (167) so we strip the placeholder page and align cleanly
+ * to the real Vorbis BOS page (`OggS` + `\x01vorbis`).
+ * Returns `-1` if no valid Ogg page is found (indicating bad decryption key/IV or corrupt payload).
  */
 export function findOggHeaderOffset(decryptedPrefix: Buffer): number {
-  const magicIdx = decryptedPrefix.indexOf(SPOTIFY_OGG_MAGIC);
-  if (magicIdx >= 0) {
-    return magicIdx;
+  if (decryptedPrefix.length >= SPOTIFY_OGG_DEFAULT_HEADER_OFFSET + 4) {
+    const afterPlaceholder = decryptedPrefix.indexOf(
+      SPOTIFY_OGG_MAGIC,
+      SPOTIFY_OGG_DEFAULT_HEADER_OFFSET,
+    );
+    if (afterPlaceholder >= 0) {
+      return afterPlaceholder;
+    }
   }
-  if (decryptedPrefix.length >= SPOTIFY_OGG_DEFAULT_HEADER_OFFSET) {
-    return SPOTIFY_OGG_DEFAULT_HEADER_OFFSET;
+
+  // Fallback only if the buffer already starts with a real Vorbis BOS page (no Spotify placeholder)
+  const firstOgg = decryptedPrefix.indexOf(SPOTIFY_OGG_MAGIC);
+  if (
+    firstOgg >= 0 &&
+    decryptedPrefix.indexOf(VORBIS_IDENT_MAGIC, firstOgg) >= 0 &&
+    decryptedPrefix.indexOf(VORBIS_IDENT_MAGIC, firstOgg) - firstOgg < 64
+  ) {
+    return firstOgg;
   }
-  return 0;
+
+  return -1;
+}
+
+/**
+ * Checks whether an on-disk Spotify `.ogg` cache file is missing a valid OggS header
+ * or still contains Spotify's unstripped 167-byte (`0xa7`) placeholder header.
+ */
+export function isInvalidCachedSpotifyOgg(filePath: string): boolean {
+  if (!filePath.toLowerCase().endsWith('.ogg')) return false;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(512);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (bytesRead < 35) return true;
+    const slice = buf.subarray(0, bytesRead);
+    if (slice.subarray(0, 4).compare(SPOTIFY_OGG_MAGIC) !== 0) {
+      return true;
+    }
+    const vorbisIdx = slice.indexOf(VORBIS_IDENT_MAGIC);
+    const secondOggAtA7 =
+      bytesRead >= SPOTIFY_OGG_DEFAULT_HEADER_OFFSET + 4 &&
+      slice
+        .subarray(SPOTIFY_OGG_DEFAULT_HEADER_OFFSET, SPOTIFY_OGG_DEFAULT_HEADER_OFFSET + 4)
+        .compare(SPOTIFY_OGG_MAGIC) === 0;
+    // Unstripped Spotify file has placeholder OggS at 0, real OggS at 0xa7, and no `\x01vorbis` near offset 0
+    if (secondOggAtA7 && (vorbisIdx < 0 || vorbisIdx >= SPOTIFY_OGG_DEFAULT_HEADER_OFFSET)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 export function extensionForSpotifyFormat(format: string): string {
@@ -255,10 +316,15 @@ export async function decryptSpotifyAudioToFile(params: {
       if (!headerStripped) {
         prefixChunks.push(decrypted);
         prefixLength += decrypted.length;
-        // Wait until we have enough bytes to reliably locate the OggS sync header (usually at byte 167)
-        if (prefixLength >= 512) {
+        // Buffer enough bytes to skip Spotify's 0xa7 placeholder and locate the real OggS BOS page
+        if (prefixLength >= SPOTIFY_OGG_PREFIX_PROBE_BYTES) {
           const combined = Buffer.concat(prefixChunks, prefixLength);
           const offset = findOggHeaderOffset(combined);
+          if (offset < 0) {
+            throw new Error(
+              `Spotify OGG 解密標頭驗證失敗（於 offset 0xa7 後找不到有效 OggS 頁，format=${format}）`,
+            );
+          }
           headerStripped = true;
           prefixChunks = [];
           prefixLength = 0;
@@ -286,6 +352,11 @@ export async function decryptSpotifyAudioToFile(params: {
       if (prefixLength > 0) {
         const combined = Buffer.concat(prefixChunks, prefixLength);
         const offset = findOggHeaderOffset(combined);
+        if (offset < 0) {
+          throw new Error(
+            `Spotify OGG 解密標頭驗證失敗（檔案長度 ${combined.length} bytes，找不到有效 OggS 頁，format=${format}）`,
+          );
+        }
         await writeChunk(combined.subarray(offset));
       }
       headerStripped = true;
@@ -295,7 +366,8 @@ export async function decryptSpotifyAudioToFile(params: {
 
     await new Promise<void>((resolve, reject) => {
       outStream.once('error', reject);
-      outStream.end(() => resolve());
+      outStream.once('close', () => resolve());
+      outStream.end();
     });
 
     const stat = fs.statSync(tempPath);

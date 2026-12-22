@@ -12,6 +12,7 @@ import type {
 import { measureFileLoudness } from './audioFilters.js';
 import type { BinaryManager } from './binaryManager.js';
 import { isSpotifyTrackUrl } from './playlistUrl.js';
+import { isInvalidCachedSpotifyOgg } from './spotifyAudioEngine.js';
 
 export function isSpotifyCacheTrack(track: Pick<Track, 'trackKey' | 'url'>): boolean {
   return track.trackKey.startsWith('sp_') || isSpotifyTrackUrl(track.url);
@@ -159,12 +160,22 @@ export class CacheManager extends EventEmitter {
     for (const entry of entries) {
       if (fs.existsSync(entry.filePath)) {
         const stat = fs.statSync(entry.filePath);
-        if (stat.size > 0) {
+        const isBadSpotifyOgg =
+          (entry.cacheBucket === 'spotify' || entry.trackKey.startsWith('sp_')) &&
+          isInvalidCachedSpotifyOgg(entry.filePath);
+        if (stat.size > 0 && !isBadSpotifyOgg) {
           validPaths.add(path.resolve(entry.filePath));
           if (stat.size !== entry.fileSizeBytes) {
             this.db.upsertCacheEntry({ ...entry, fileSizeBytes: stat.size });
           }
           continue;
+        }
+        if (isBadSpotifyOgg) {
+          try {
+            fs.unlinkSync(entry.filePath);
+          } catch {
+            // ignore
+          }
         }
       }
       this.db.deleteCacheEntry(entry.trackKey);
@@ -180,6 +191,18 @@ export class CacheManager extends EventEmitter {
     const entry = this.db.getCacheEntry(trackKey);
     if (!entry) return null;
     if (!fs.existsSync(entry.filePath)) {
+      this.db.deleteCacheEntry(trackKey);
+      return null;
+    }
+    if (
+      (entry.cacheBucket === 'spotify' || entry.trackKey.startsWith('sp_')) &&
+      isInvalidCachedSpotifyOgg(entry.filePath)
+    ) {
+      try {
+        fs.unlinkSync(entry.filePath);
+      } catch {
+        // ignore
+      }
       this.db.deleteCacheEntry(trackKey);
       return null;
     }

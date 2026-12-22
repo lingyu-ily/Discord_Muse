@@ -19,6 +19,7 @@ import {
   SpotifyAudioEngine,
   decryptSpotifyAudioToFile,
   findOggHeaderOffset,
+  isInvalidCachedSpotifyOgg,
   parseOAuthCallbackInput,
   type LibrespotBinding,
 } from '../src/audio/spotifyAudioEngine.js';
@@ -34,9 +35,18 @@ function createTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'discord-muse-spotify-test-'));
 }
 
+function buildValidOggPayload(body: Buffer): Buffer {
+  // Minimal OggS + \x01vorbis header prefix matching a real Vorbis BOS page
+  const pageHeader = Buffer.alloc(28, 0);
+  pageHeader.write('OggS', 0, 'ascii');
+  return Buffer.concat([pageHeader, Buffer.from('\x01vorbis', 'binary'), body]);
+}
+
 function buildEncryptedSpotifyOgg(keyHex: string, payloadBytes: Buffer): Buffer {
+  // Real Spotify OGG files start with a 167-byte (0xa7) placeholder page that ALSO begins with 'OggS'
   const customHeader = Buffer.alloc(167, 0xaa);
-  const oggPlain = Buffer.concat([customHeader, Buffer.from('OggS', 'ascii'), payloadBytes]);
+  customHeader.write('OggS', 0, 'ascii');
+  const oggPlain = Buffer.concat([customHeader, buildValidOggPayload(payloadBytes)]);
   const cipher = crypto.createCipheriv(
     'aes-128-ctr',
     Buffer.from(keyHex, 'hex'),
@@ -107,7 +117,12 @@ test('decryptSpotifyAudioToFile decrypts AES-128-CTR stream, strips 167-byte Spo
   }) as typeof fetch;
 
   try {
-    assert.equal(findOggHeaderOffset(Buffer.concat([Buffer.alloc(167, 1), Buffer.from('OggS')])), 167);
+    // Must skip the placeholder 'OggS' at offset 0 and locate the real Vorbis BOS 'OggS' at 0xa7 (167)
+    const fakeWithPlaceholder = Buffer.concat([
+      Buffer.concat([Buffer.from('OggS', 'ascii'), Buffer.alloc(163, 0xaa)]),
+      buildValidOggPayload(Buffer.from('audio')),
+    ]);
+    assert.equal(findOggHeaderOffset(fakeWithPlaceholder), 167);
 
     const res = await decryptSpotifyAudioToFile({
       cdnUrl: 'https://audio-fa.scdn.co/audio/test',
@@ -123,9 +138,16 @@ test('decryptSpotifyAudioToFile decrypts AES-128-CTR stream, strips 167-byte Spo
     assert.equal(fs.existsSync(res.filePath), true);
     const written = fs.readFileSync(res.filePath);
     assert.equal(written.subarray(0, 4).toString('ascii'), 'OggS');
-    assert.deepEqual(written.subarray(4), bodyPayload);
+    assert.equal(written.indexOf(Buffer.from('\x01vorbis', 'binary')), 28);
+    assert.deepEqual(written.subarray(35), bodyPayload);
     assert.equal(res.fileSizeBytes, written.length);
+    assert.equal(isInvalidCachedSpotifyOgg(res.filePath), false);
     assert.ok(progressValues.includes(100));
+
+    // Verify unstripped legacy file is detected as invalid
+    const badPath = path.join(root, 'bad_unstripped.ogg');
+    fs.writeFileSync(badPath, fakeWithPlaceholder);
+    assert.equal(isInvalidCachedSpotifyOgg(badPath), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -320,8 +342,9 @@ test('Dual-bucket CacheManager isolates YouTube & Spotify caches, supports ephem
     async downloadAudio(_url, dir, trackKey) {
       spDownloadCalled++;
       const filePath = path.join(dir, `${trackKey}.ogg`);
-      fs.writeFileSync(filePath, Buffer.alloc(8192, 2));
-      return { filePath, fileSizeBytes: 8192 };
+      const content = buildValidOggPayload(Buffer.alloc(8192 - 35, 2));
+      fs.writeFileSync(filePath, content);
+      return { filePath, fileSizeBytes: content.length };
     },
   };
 
@@ -637,8 +660,9 @@ test('Web API enforces playbackSourceMode, exposes unified Spotify cache & OAuth
   const fakeSpDownloader: AudioDownloader = {
     async downloadAudio(_url, dir, trackKey) {
       const filePath = path.join(dir, `${trackKey}.ogg`);
-      fs.writeFileSync(filePath, Buffer.alloc(2048, 5));
-      return { filePath, fileSizeBytes: 2048 };
+      const content = buildValidOggPayload(Buffer.alloc(2048 - 35, 5));
+      fs.writeFileSync(filePath, content);
+      return { filePath, fileSizeBytes: content.length };
     },
   };
   const cache = new CacheManager(db, config.cacheDir, ytdlp, null, {
