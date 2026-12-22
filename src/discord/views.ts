@@ -125,7 +125,7 @@ export function buildSearchPickerPayload(
 
 export const PLAYBACK_SOURCE_MODE_LABELS: Record<PlaybackSourceMode, string> = {
   youtube: 'YouTube 模式（預設）',
-  spotify: 'Spotify 模式（純直連）',
+  spotify: 'Spotify 模式（原生下載）',
   dual: '雙模式（YouTube + Spotify）',
 };
 
@@ -160,9 +160,10 @@ export function buildCacheStatusPayload(
       createTextDisplay(
         [
           '### 🟢 Spotify 獨立音訊快取狀態 (`data/spotify-cache`)',
-          `**快取開關**：${spotifyStats.enabled ? '開啟' : '關閉'}`,
+          `**快取開關**：${spotifyStats.enabled ? '開啟' : '關閉（播完即清理暫存）'}`,
           `**已使用空間**：${formatBytes(spotifyStats.totalBytes)} / ${formatBytes(spotifyStats.maxBytes)}`,
-          `**已快取檔案數**：${spotifyStats.fileCount} 個`,
+          `**已快取曲目數**：${spotifyStats.fileCount} 首`,
+          `**背景下載任務**：下載中 ${spotifyStats.activeDownloads} / 排隊 ${spotifyStats.pendingDownloads}`,
         ].join('\n'),
       ),
     );

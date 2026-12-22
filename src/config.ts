@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
-import type { SpotifyAuthMode } from './types/music.js';
 
 dotenv.config();
 
@@ -35,11 +34,8 @@ const envSchema = z.object({
   FFMPEG_PATH: z.string().default(''),
   YTDLP_COOKIES_PATH: z.string().default(''),
   SPOTIFY_ENABLED: z.string().optional(),
-  GOLIBRESPOT_PATH: z.string().default(''),
-  SPOTIFY_DEVICE_NAME: z.string().default('Discord Muse'),
+  SPOTIFY_CLIENT_ID: z.string().default(''),
   SPOTIFY_BITRATE: z.coerce.number().int().default(320),
-  SPOTIFY_DAEMON_PORT: z.coerce.number().int().min(1024).max(65535).default(3678),
-  SPOTIFY_AUTH_MODE: z.enum(['device_auth', 'zeroconf']).default('device_auth'),
   SPOTIFY_CACHE_ENABLED: z.string().optional(),
   SPOTIFY_CACHE_MAX_SIZE_MB: z.coerce.number().int().min(64).max(102400).default(1024),
 });
@@ -67,11 +63,8 @@ export interface AppConfig {
   ffmpegPath: string;
   ytdlpCookiesPath: string;
   spotifyEnabled: boolean;
-  goLibrespotPath: string;
-  spotifyDeviceName: string;
+  spotifyClientId: string;
   spotifyBitrate: 96 | 160 | 320;
-  spotifyDaemonPort: number;
-  spotifyAuthMode: SpotifyAuthMode;
   defaultSpotifyCacheEnabled: boolean;
   defaultSpotifyCacheMaxSizeMb: number;
 }
@@ -106,7 +99,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   const normalizedBitrate: 96 | 160 | 320 =
     parsed.SPOTIFY_BITRATE === 96 || parsed.SPOTIFY_BITRATE === 160 ? parsed.SPOTIFY_BITRATE : 320;
-  const spotifyEnabled = parseEnvBoolean(parsed.SPOTIFY_ENABLED, process.platform !== 'win32');
+  const spotifyEnabled = parseEnvBoolean(parsed.SPOTIFY_ENABLED, true);
   const defaultSpotifyCacheEnabled = parseEnvBoolean(parsed.SPOTIFY_CACHE_ENABLED, true);
 
   const webPort = parsed.WEB_PORT ?? parsed.SERVER_PORT ?? 3000;
@@ -142,11 +135,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ffmpegPath: parsed.FFMPEG_PATH.trim(),
     ytdlpCookiesPath: parsed.YTDLP_COOKIES_PATH.trim(),
     spotifyEnabled,
-    goLibrespotPath: parsed.GOLIBRESPOT_PATH.trim(),
-    spotifyDeviceName: parsed.SPOTIFY_DEVICE_NAME.trim() || 'Discord Muse',
+    spotifyClientId: parsed.SPOTIFY_CLIENT_ID.trim(),
     spotifyBitrate: normalizedBitrate,
-    spotifyDaemonPort: parsed.SPOTIFY_DAEMON_PORT,
-    spotifyAuthMode: parsed.SPOTIFY_AUTH_MODE,
     defaultSpotifyCacheEnabled,
     defaultSpotifyCacheMaxSizeMb: parsed.SPOTIFY_CACHE_MAX_SIZE_MB,
   };

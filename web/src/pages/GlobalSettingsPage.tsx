@@ -25,16 +25,12 @@ interface GlobalSettingsPageProps {
 
 const SPOTIFY_STATE_LABELS: Record<SpotifyDaemonStatus['state'], { text: string; tone: string }> = {
   disabled: { text: '已停用', tone: 'bg-slate-800 text-slate-300 border-slate-700' },
-  unsupported_os: {
-    text: '不支援此作業系統（需 Linux / Docker）',
-    tone: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-  },
-  starting: { text: '啟動中...', tone: 'bg-sky-500/15 text-sky-300 border-sky-500/30' },
+  starting: { text: '初始化中...', tone: 'bg-sky-500/15 text-sky-300 border-sky-500/30' },
   awaiting_auth: {
-    text: '等待 Spotify Premium 裝置授權',
+    text: '等待 Spotify Premium OAuth 授權',
     tone: 'bg-amber-500/20 text-amber-200 border-amber-500/40',
   },
-  ready: { text: '已連線就緒', tone: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' },
+  ready: { text: '已就緒（無搶占下載模式）', tone: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' },
   error: { text: '引擎異常', tone: 'bg-rose-500/20 text-rose-300 border-rose-500/40' },
 };
 
@@ -43,6 +39,7 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
   const [cache, setCache] = useState<CacheStats | null>(null);
   const [spotifyStatus, setSpotifyStatus] = useState<SpotifyDaemonStatus | null>(null);
   const [spotifyCache, setSpotifyCache] = useState<SpotifyCacheStats | null>(null);
+  const [spotifyCallbackInput, setSpotifyCallbackInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [spotifyBusy, setSpotifyBusy] = useState(false);
 
@@ -117,7 +114,29 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
         method: 'POST',
       });
       setSpotifyStatus(res.status);
-      onNotify('已重新啟動 Spotify 直連引擎', 'success');
+      onNotify('已重新連線 Spotify 原生下載引擎', 'success');
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setSpotifyBusy(false);
+    }
+  };
+
+  const handleSubmitSpotifyCallback = async () => {
+    const trimmed = spotifyCallbackInput.trim();
+    if (!trimmed) {
+      onNotify('請先貼上瀏覽器導向後的回呼網址或授權碼', 'error');
+      return;
+    }
+    setSpotifyBusy(true);
+    try {
+      const res = await apiRequest<{ status: SpotifyDaemonStatus }>('/api/spotify/auth/callback', {
+        method: 'POST',
+        body: JSON.stringify({ callbackUrlOrCode: trimmed }),
+      });
+      setSpotifyStatus(res.status);
+      setSpotifyCallbackInput('');
+      onNotify('Spotify Premium OAuth 授權完成！後續將由內部播放器下載播放，不搶占帳號播放狀態。', 'success');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
@@ -132,7 +151,8 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
         method: 'POST',
       });
       setSpotifyStatus(res.status);
-      onNotify('已清除 Spotify 憑證，請依照新的裝置授權連結重新登入', 'success');
+      setSpotifyCallbackInput('');
+      onNotify('已清除 Spotify 憑證，請使用下方新的 OAuth 連結重新授權', 'success');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
@@ -150,7 +170,7 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
       }>('/api/spotify/cache/clear', { method: 'POST' });
       setSpotifyCache(res.stats);
       onNotify(
-        `已清理 ${res.removedCount} 個 Spotify 快取檔案，釋放 ${res.freedFormatted}（不影響 YouTube 緩存）`,
+        `已清理 ${res.removedCount} 首未受保護的 Spotify 快取曲目，釋放 ${res.freedFormatted}（不影響 YouTube 緩存）`,
         'success',
       );
     } catch (err) {
@@ -176,10 +196,10 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
     }
   };
 
-  const handleDeleteSpotifyCacheItem = async (relativePath: string) => {
+  const handleDeleteSpotifyCacheItem = async (trackKey: string) => {
     try {
       const res = await apiRequest<{ stats: SpotifyCacheStats }>(
-        `/api/spotify/cache/file?path=${encodeURIComponent(relativePath)}`,
+        `/api/spotify/cache/${encodeURIComponent(trackKey)}`,
         { method: 'DELETE' },
       );
       setSpotifyCache(res.stats);
@@ -459,12 +479,12 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
         </div>
       </section>
 
-      {/* Spotify Direct Engine & Independent Spotify Cache */}
+      {/* Spotify Native Download Engine & Independent Spotify Cache */}
       <section className="rounded-2xl border border-emerald-500/25 bg-slate-900/70 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-emerald-400 font-semibold">
             <Radio className="h-5 w-5" />
-            Spotify 直連播放引擎 (go-librespot) 與獨立快取 (`data/spotify-cache`)
+            Spotify 原生下載引擎（不搶占帳號播放狀態）與獨立快取 (`data/spotify-cache`)
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -483,7 +503,7 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs text-slate-200 cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              重啟引擎
+              重新連線
             </button>
             <button
               type="button"
@@ -501,13 +521,13 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-50 text-xs text-rose-300 border border-rose-500/30 cursor-pointer"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              清理 Spotify 快取
+              清理未使用 Spotify 快取
             </button>
           </div>
         </div>
 
         {spotifyStatus && (
-          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-3">
             <div className="flex flex-wrap items-center gap-2.5 text-sm">
               <span
                 className={`px-2.5 py-0.5 rounded-lg text-xs font-semibold border ${
@@ -517,8 +537,7 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
                 {SPOTIFY_STATE_LABELS[spotifyStatus.state].text}
               </span>
               <span className="text-slate-300">
-                裝置：<strong className="text-white">{spotifyStatus.deviceName}</strong>（
-                {spotifyStatus.bitrate} kbps）
+                下載音質：<strong className="text-white">{spotifyStatus.bitrate} kbps</strong>（下載完成後交由內部播放器統一播放）
               </span>
               {spotifyStatus.accountUsername && (
                 <span className="text-xs text-emerald-300">
@@ -528,29 +547,38 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
             </div>
 
             {spotifyStatus.state === 'awaiting_auth' && (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200 space-y-1.5">
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200 space-y-2.5">
                 <div className="font-semibold">
-                  請使用 Spotify Premium 帳號開啟下方授權連結完成無頭裝置登入：
+                  請使用 Spotify Premium 帳號完成一次 OAuth 授權（本機瀏覽器會自動回呼；遠端伺服器請複製導向後的 `http://127.0.0.1:8898/login?code=...` 網址貼回下方）：
                 </div>
-                {spotifyStatus.pairingUrl && (
+                {spotifyStatus.authUrl && (
                   <a
-                    href={spotifyStatus.pairingUrl}
+                    href={spotifyStatus.authUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-emerald-300 underline break-all"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
                   >
                     <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                    {spotifyStatus.pairingUrl}
+                    開啟 Spotify OAuth 授權頁面
                   </a>
                 )}
-                {spotifyStatus.pairingCode && (
-                  <div>
-                    配對碼：
-                    <code className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 font-mono text-sm">
-                      {spotifyStatus.pairingCode}
-                    </code>
-                  </div>
-                )}
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={spotifyCallbackInput}
+                    onChange={(e) => setSpotifyCallbackInput(e.target.value)}
+                    placeholder="貼上導向後的完整網址 (http://127.0.0.1:8898/login?code=...) 或純授權碼"
+                    className="flex-1 rounded-xl border border-amber-500/30 bg-slate-950 px-3 py-2 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={spotifyBusy}
+                    onClick={() => void handleSubmitSpotifyCallback()}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-slate-950 cursor-pointer shrink-0"
+                  >
+                    完成授權
+                  </button>
+                </div>
               </div>
             )}
 
@@ -561,17 +589,19 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
         )}
 
         {spotifyCache && (
-          <div className="space-y-2">
-            <div className="flex justify-between text-xs text-slate-400">
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+            <div className="flex flex-wrap items-center justify-between text-xs text-slate-300 mb-2">
               <span>
-                Spotify 獨立快取已使用 {formatBytes(spotifyCache.totalBytes)} /{' '}
-                {formatBytes(spotifyCache.maxBytes)}（{spotifyCache.fileCount} 個快取檔案，與 YouTube 緩存分開管理）
-              </span>
-              <span>
+                已使用 <strong>{formatBytes(spotifyCache.totalBytes)}</strong> /{' '}
+                {formatBytes(spotifyCache.maxBytes)} (
                 {spotifyCache.maxBytes > 0
                   ? Math.min(100, Math.round((spotifyCache.totalBytes / spotifyCache.maxBytes) * 100))
                   : 0}
-                %
+                %)
+              </span>
+              <span>
+                已快取 <strong>{spotifyCache.fileCount}</strong> 首 • 背景下載中{' '}
+                {spotifyCache.activeDownloads} / 排隊 {spotifyCache.pendingDownloads}
               </span>
             </div>
             <div className="h-2.5 rounded-full bg-slate-800 overflow-hidden">
@@ -592,9 +622,9 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
         <div className="grid md:grid-cols-2 gap-4">
           <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3 cursor-pointer">
             <div>
-              <div className="text-sm font-medium text-white">啟用 Spotify 獨立快取</div>
+              <div className="text-sm font-medium text-white">啟用 Spotify 持久化快取</div>
               <div className="text-xs text-slate-400">
-                於 data/spotify-cache 儲存加密音訊快取，重播免重新拉取
+                加入佇列即背景下載並保留於 data/spotify-cache（關閉時播完自動清理暫存）
               </div>
             </div>
             <input
@@ -625,38 +655,45 @@ export const GlobalSettingsPage: React.FC<GlobalSettingsPageProps> = ({ onNotify
             <div className="max-h-80 overflow-y-auto divide-y divide-slate-800/70">
               {spotifyCache.entries.length === 0 ? (
                 <div className="p-6 text-center text-sm text-slate-500">
-                  目前尚無任何 Spotify 快取檔案（播放 Spotify 曲目後將自動寫入 data/spotify-cache）
+                  目前尚無任何 Spotify 快取檔案（點播 Spotify 曲目後將自動下載至 data/spotify-cache）
                 </div>
               ) : (
                 spotifyCache.entries.map((entry) => (
                   <div
-                    key={entry.relativePath}
+                    key={entry.trackKey}
                     className="px-4 py-2.5 flex items-center gap-3 hover:bg-slate-800/40"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="text-sm font-medium text-slate-100 truncate">
-                          {entry.title || entry.relativePath}
+                          {entry.title}
                         </span>
                         <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 shrink-0">
                           Spotify
                         </span>
+                        {entry.isProtected && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                            <Shield className="h-2.5 w-2.5" />
+                            佇列保護中
+                          </span>
+                        )}
+                        {entry.loudness && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-300">
+                            {entry.loudness.inputI.toFixed(1)} LUFS
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-slate-400 truncate">
-                        {entry.author ? `${entry.author} • ` : ''}
-                        {entry.durationSec && entry.durationSec > 0
-                          ? `${formatDuration(entry.durationSec)} • `
-                          : ''}
-                        {formatBytes(entry.fileSizeBytes)} •{' '}
-                        {new Date(entry.modifiedAt).toLocaleString()}
-                        {entry.title ? ` • ${entry.relativePath}` : ''}
+                        {entry.author} • {formatDuration(entry.durationSec)} •{' '}
+                        {formatBytes(entry.fileSizeBytes)}
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={() => void handleDeleteSpotifyCacheItem(entry.relativePath)}
-                      className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
-                      title="刪除此 Spotify 快取檔案"
+                      disabled={entry.isProtected}
+                      onClick={() => void handleDeleteSpotifyCacheItem(entry.trackKey)}
+                      className="p-1.5 rounded-lg hover:bg-rose-500/20 disabled:opacity-30 text-slate-400 hover:text-rose-400 cursor-pointer"
+                      title={entry.isProtected ? '佇列或播放中曲目受保護' : '刪除此 Spotify 快取檔案'}
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>

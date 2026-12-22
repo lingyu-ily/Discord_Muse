@@ -1,10 +1,8 @@
 import { BinaryManager } from './audio/binaryManager.js';
 import { CacheManager } from './audio/cacheManager.js';
-import { GoLibrespotManager } from './audio/goLibrespotManager.js';
 import { PlayerManager } from './audio/playerManager.js';
 import { SpotifyService } from './audio/spotify.js';
-import { SpotifyCacheService } from './audio/spotifyCache.js';
-import { SpotifyPlaybackCoordinator } from './audio/spotifyPlayback.js';
+import { SpotifyAudioEngine } from './audio/spotifyAudioEngine.js';
 import { YtDlpService } from './audio/ytdlp.js';
 import { loadConfig } from './config.js';
 import { AppDatabase } from './db/repositories.js';
@@ -31,12 +29,7 @@ async function main(): Promise<void> {
     spotifyCacheMaxSizeMb: config.defaultSpotifyCacheMaxSizeMb,
   });
 
-  const binaries = new BinaryManager(
-    config.binDir,
-    config.ytdlpPath,
-    config.ffmpegPath,
-    config.goLibrespotPath,
-  );
+  const binaries = new BinaryManager(config.binDir, config.ytdlpPath, config.ffmpegPath);
   try {
     const ffmpegBin = binaries.resolveFfmpeg();
     console.log(`[Audio] FFmpeg 就緒：${ffmpegBin}`);
@@ -44,41 +37,29 @@ async function main(): Promise<void> {
     console.warn(`[Audio] ${(err as Error).message}`);
   }
 
-  const spotifyManager = new GoLibrespotManager(db, binaries, {
+  const spotifyEngine = new SpotifyAudioEngine({
     enabled: config.spotifyEnabled,
     spotifyDir: config.spotifyDir,
-    spotifyCacheDir: config.spotifyCacheDir,
-    deviceName: config.spotifyDeviceName,
     bitrate: config.spotifyBitrate,
-    daemonPort: config.spotifyDaemonPort,
-    authMode: config.spotifyAuthMode,
+    clientId: config.spotifyClientId,
   });
-  const spotifyCache = new SpotifyCacheService(db, config.spotifyCacheDir);
   const spotifyService = new SpotifyService({
-    client: spotifyManager.client,
-    isClientReady: () => spotifyManager.isReady(),
+    client: spotifyEngine,
+    isClientReady: () => spotifyEngine.isReady(),
   });
-
-  let playersRef: PlayerManager | null = null;
-  const spotifyPlayback = SpotifyPlaybackCoordinator.fromManager(
-    db,
-    spotifyManager,
-    () => playersRef?.findAutoAttachSpotifyGuildId() ?? null,
-  );
 
   const ytdlp = new YtDlpService(
     binaries,
     () => db.getGlobalSettings().ytdlpCookiesPath,
     spotifyService,
   );
-  const cache = new CacheManager(db, config.cacheDir, ytdlp, binaries);
-  const players = new PlayerManager(db, cache, ytdlp, binaries, spotifyPlayback);
-  playersRef = players;
-  players.on('stateUpdate', (snap) => {
-    if (snap.currentTrack && snap.currentTrack.source.toLowerCase() === 'spotify') {
-      spotifyCache.observePlayingTrack(snap.currentTrack);
-    }
+  const cache = new CacheManager(db, config.cacheDir, ytdlp, binaries, {
+    cacheDir: config.spotifyCacheDir,
+    downloader: spotifyEngine,
   });
+  spotifyEngine.setQueueCountsProvider(() => cache.getSpotifyQueueCounts());
+
+  const players = new PlayerManager(db, cache, ytdlp, binaries);
   const actionLogs = new ActionLogService(db);
   const panelManager = new ControlPanelManager(db, players);
   const presenceManager = new PresenceManager(db, players);
@@ -92,8 +73,7 @@ async function main(): Promise<void> {
     actionLogs,
     panelManager,
     presenceManager,
-    spotifyManager,
-    spotifyCache,
+    spotifyEngine,
   );
 
   const web = createWebServer({
@@ -106,12 +86,11 @@ async function main(): Promise<void> {
     panelManager,
     presenceManager,
     bot,
-    spotifyManager,
-    spotifyCache,
+    spotifyEngine,
   });
 
-  // Start go-librespot in background so web/bot come online immediately even while awaiting device_auth
-  void spotifyManager.start();
+  // Start Spotify native download engine in background so web/bot come online immediately even while awaiting OAuth
+  void spotifyEngine.start();
 
   await web.start();
   await bot.start();
@@ -126,9 +105,7 @@ async function main(): Promise<void> {
     console.log(`\n[System] 收到 ${signal}，正在優雅關閉 Discord Muse...`);
     try {
       players.shutdownAll();
-      spotifyPlayback.dispose();
-      spotifyCache.dispose();
-      await spotifyManager.stop();
+      await spotifyEngine.stop();
       await web.stop();
       await bot.stop();
       db.close();

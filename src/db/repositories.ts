@@ -5,6 +5,7 @@ import type {
   ActionLogEntry,
   ActionReplyMode,
   ActionSource,
+  CacheBucket,
   CacheEntry,
   DefaultPlaylistMode,
   DefaultPlaylistSummary,
@@ -332,6 +333,10 @@ export class AppDatabase {
     }
     return {
       trackKey: String(row.track_key),
+      cacheBucket:
+        row.cache_bucket === 'spotify' || String(row.track_key).startsWith('sp_')
+          ? 'spotify'
+          : 'youtube',
       sourceUrl: String(row.source_url),
       title: String(row.title),
       author: String(row.author),
@@ -352,23 +357,31 @@ export class AppDatabase {
     return row ? this.mapCacheRow(row) : null;
   }
 
-  listCacheEntries(orderBy: 'lru' | 'recent' = 'recent'): CacheEntry[] {
-    const sql =
-      orderBy === 'lru'
-        ? 'SELECT * FROM cache_entries ORDER BY last_accessed_at ASC'
-        : 'SELECT * FROM cache_entries ORDER BY last_accessed_at DESC';
-    const rows = this.db.prepare(sql).all() as Record<string, unknown>[];
+  listCacheEntries(orderBy: 'lru' | 'recent' = 'recent', bucket?: CacheBucket): CacheEntry[] {
+    const dir = orderBy === 'lru' ? 'ASC' : 'DESC';
+    if (bucket) {
+      const rows = this.db
+        .prepare(`SELECT * FROM cache_entries WHERE cache_bucket = ? ORDER BY last_accessed_at ${dir}`)
+        .all(bucket) as Record<string, unknown>[];
+      return rows.map((r) => this.mapCacheRow(r));
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM cache_entries ORDER BY last_accessed_at ${dir}`)
+      .all() as Record<string, unknown>[];
     return rows.map((r) => this.mapCacheRow(r));
   }
 
   upsertCacheEntry(entry: CacheEntry): void {
+    const bucket: CacheBucket =
+      entry.cacheBucket ?? (entry.trackKey.startsWith('sp_') ? 'spotify' : 'youtube');
     this.db
       .prepare(
         `INSERT INTO cache_entries (
-          track_key, source_url, title, author, duration_sec, thumbnail,
+          track_key, cache_bucket, source_url, title, author, duration_sec, thumbnail,
           file_path, file_size_bytes, loudness_json, last_accessed_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(track_key) DO UPDATE SET
+          cache_bucket = excluded.cache_bucket,
           source_url = excluded.source_url,
           title = excluded.title,
           author = excluded.author,
@@ -381,6 +394,7 @@ export class AppDatabase {
       )
       .run(
         entry.trackKey,
+        bucket,
         entry.sourceUrl,
         entry.title,
         entry.author,
@@ -410,10 +424,16 @@ export class AppDatabase {
     this.db.prepare('DELETE FROM cache_entries WHERE track_key = ?').run(trackKey);
   }
 
-  getTotalCacheBytes(): number {
-    const row = this.db
-      .prepare('SELECT COALESCE(SUM(file_size_bytes), 0) AS total FROM cache_entries')
-      .get() as Record<string, unknown>;
+  getTotalCacheBytes(bucket?: CacheBucket): number {
+    const row = (
+      bucket
+        ? this.db
+            .prepare('SELECT COALESCE(SUM(file_size_bytes), 0) AS total FROM cache_entries WHERE cache_bucket = ?')
+            .get(bucket)
+        : this.db
+            .prepare('SELECT COALESCE(SUM(file_size_bytes), 0) AS total FROM cache_entries')
+            .get()
+    ) as Record<string, unknown>;
     return Number(row.total ?? 0);
   }
 

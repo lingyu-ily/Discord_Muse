@@ -7,10 +7,9 @@ import express, { type Express, type Request, type Response } from 'express';
 import { Server as SocketIOServer } from 'socket.io';
 import { z } from 'zod';
 import type { CacheManager } from '../audio/cacheManager.js';
-import type { GoLibrespotManager } from '../audio/goLibrespotManager.js';
 import type { PlayerManager } from '../audio/playerManager.js';
 import { buildTrackKey } from '../audio/playlistUrl.js';
-import type { SpotifyCacheService } from '../audio/spotifyCache.js';
+import type { SpotifyAudioEngine } from '../audio/spotifyAudioEngine.js';
 import { validateQueryForMode, type YtDlpService } from '../audio/ytdlp.js';
 import type { AppConfig } from '../config.js';
 import type { AppDatabase } from '../db/repositories.js';
@@ -48,8 +47,7 @@ export interface WebServerDeps {
   bot: Pick<DiscordBot, 'isReady' | 'listGuildSummaries' | 'joinVoiceChannelById'> & {
     client?: { user?: { tag: string; displayAvatarURL?: () => string } | null };
   };
-  spotifyManager?: GoLibrespotManager | null;
-  spotifyCache?: SpotifyCacheService | null;
+  spotifyEngine?: SpotifyAudioEngine | null;
   staticDir?: string;
 }
 
@@ -128,8 +126,7 @@ export function createWebServer(deps: WebServerDeps) {
     panelManager,
     presenceManager,
     bot,
-    spotifyManager = null,
-    spotifyCache = null,
+    spotifyEngine = null,
   } = deps;
 
   const authConfig: AuthConfig = {
@@ -335,6 +332,7 @@ export function createWebServer(deps: WebServerDeps) {
   api.use('/global', requireAdminMiddleware);
   api.use('/cache', requireAdminMiddleware);
   api.use('/spotify/cache', requireAdminMiddleware);
+  api.use('/spotify/auth', requireAdminMiddleware);
   api.use('/spotify/restart', requireAdminMiddleware);
   api.use('/spotify/reset-auth', requireAdminMiddleware);
 
@@ -466,55 +464,6 @@ export function createWebServer(deps: WebServerDeps) {
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
-
-  api.post('/guilds/:guildId/spotify/connect', async (req, res) => {
-    const guildId = req.params.guildId;
-    const player = players.getOrCreate(guildId);
-    const voiceChannelId =
-      typeof req.body?.voiceChannelId === 'string' ? req.body.voiceChannelId : '';
-
-    try {
-      const settings = db.getGuildSettings(guildId);
-      if (settings.playbackSourceMode === 'youtube') {
-        res.status(400).json({
-          error: '目前伺服器為 YouTube 模式，請先於「伺服器設定」切換至 Spotify 模式或雙模式。',
-        });
-        return;
-      }
-      if (!player.getVoiceChannelId() && voiceChannelId) {
-        await bot.joinVoiceChannelById(guildId, voiceChannelId);
-      }
-      await player.startSpotifyConnectMode();
-      const actor = getWebActor(res);
-      await actionLogs.log({
-        guildId,
-        actorId: actor.id,
-        actorName: actor.name,
-        source: 'web',
-        action: '開啟 Spotify Connect 投放',
-        details: '從網頁後台開啟 Spotify Connect 投放模式',
-      });
-      res.json({ ok: true, state: player.getSnapshot() });
-    } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
-    }
-  });
-
-  api.post('/guilds/:guildId/spotify/disconnect', async (req, res) => {
-    const guildId = req.params.guildId;
-    const player = players.getOrCreate(guildId);
-    player.stopSpotifyConnectMode(true);
-    const actor = getWebActor(res);
-    await actionLogs.log({
-      guildId,
-      actorId: actor.id,
-      actorName: actor.name,
-      source: 'web',
-      action: '關閉 Spotify Connect 投放',
-      details: '從網頁後台關閉 Spotify Connect 投放模式',
-    });
-    res.json({ ok: true, state: player.getSnapshot() });
   });
 
   api.post('/guilds/:guildId/player/enqueue', async (req, res) => {
@@ -1060,140 +1009,112 @@ export function createWebServer(deps: WebServerDeps) {
       res.status(400).json({ error: '全域設定格式錯誤。', issues: parsed.error.issues });
       return;
     }
-    const prev = db.getGlobalSettings();
     const updated = db.updateGlobalSettings(parsed.data);
     presenceManager.refreshAll();
-    cache.enforceQuota();
-
-    const spotifyCacheChanged =
-      prev.spotifyCacheEnabled !== updated.spotifyCacheEnabled ||
-      prev.spotifyCacheMaxSizeMb !== updated.spotifyCacheMaxSizeMb;
-    if (spotifyCacheChanged && spotifyManager) {
-      void spotifyManager.applyCacheSettings().catch(() => undefined);
-    }
+    cache.enforceQuota('youtube');
+    cache.enforceQuota('spotify');
 
     res.json(updated);
   });
 
-  // Spotify engine status, auth management, and independent Spotify cache endpoints
+  // Spotify native download engine status, OAuth management, and independent Spotify cache endpoints
   api.get('/spotify/status', (_req, res) => {
     const session = getWebSession(res);
     const isAdmin = session?.scope === 'admin';
-    if (!spotifyManager) {
+    if (!spotifyEngine) {
+      const counts = cache.getSpotifyQueueCounts();
       res.json({
         enabled: false,
-        supportedPlatform: process.platform === 'linux' || process.platform === 'darwin',
         state: 'disabled',
-        deviceName: config.spotifyDeviceName,
-        authMode: config.spotifyAuthMode,
         bitrate: config.spotifyBitrate,
-        pairingUrl: null,
-        pairingCode: null,
+        authUrl: null,
         accountUsername: null,
         lastError: null,
-        activeGuildId: null,
-        activeMode: 'idle',
+        activeDownloads: counts.activeDownloads,
+        pendingDownloads: counts.pendingDownloads,
       });
       return;
     }
-    const st = spotifyManager.getStatus();
+    const st = spotifyEngine.getStatus();
     res.json({
       ...st,
-      pairingUrl: isAdmin ? st.pairingUrl : null,
-      pairingCode: isAdmin ? st.pairingCode : null,
+      authUrl: isAdmin ? st.authUrl : null,
     });
   });
 
+  api.post('/spotify/auth/callback', async (req, res) => {
+    if (!spotifyEngine) {
+      res.status(400).json({ error: 'Spotify 原生下載模組未啟用。' });
+      return;
+    }
+    const raw =
+      typeof req.body?.callbackUrlOrCode === 'string'
+        ? req.body.callbackUrlOrCode
+        : typeof req.body?.code === 'string'
+          ? req.body.code
+          : '';
+    try {
+      const status = await spotifyEngine.completeAuthCallback(raw);
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   api.post('/spotify/restart', async (_req, res) => {
-    if (!spotifyManager) {
-      res.status(400).json({ error: 'Spotify 直連模組未啟用。' });
+    if (!spotifyEngine) {
+      res.status(400).json({ error: 'Spotify 原生下載模組未啟用。' });
       return;
     }
     try {
-      await spotifyManager.restart();
-      res.json({ ok: true, status: spotifyManager.getStatus() });
+      await spotifyEngine.restart();
+      res.json({ ok: true, status: spotifyEngine.getStatus() });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
   });
 
   api.post('/spotify/reset-auth', async (_req, res) => {
-    if (!spotifyManager) {
-      res.status(400).json({ error: 'Spotify 直連模組未啟用。' });
+    if (!spotifyEngine) {
+      res.status(400).json({ error: 'Spotify 原生下載模組未啟用。' });
       return;
     }
     try {
-      await spotifyManager.resetCredentials();
-      res.json({ ok: true, status: spotifyManager.getStatus() });
+      await spotifyEngine.resetCredentials();
+      res.json({ ok: true, status: spotifyEngine.getStatus() });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
   });
 
   api.get('/spotify/cache', (_req, res) => {
-    if (!spotifyCache) {
-      const globalSettings = db.getGlobalSettings();
-      res.json({
-        enabled: globalSettings.spotifyCacheEnabled,
-        cacheDir: config.spotifyCacheDir,
-        totalBytes: 0,
-        maxBytes: globalSettings.spotifyCacheMaxSizeMb * 1024 * 1024,
-        fileCount: 0,
-        entries: [],
-      });
-      return;
-    }
-    res.json(spotifyCache.getStats());
+    res.json(cache.getSpotifyStats());
   });
 
-  api.post('/spotify/cache/clear', async (_req, res) => {
-    if (!spotifyCache) {
-      res.status(400).json({ error: 'Spotify 快取服務未初始化。' });
-      return;
-    }
-    try {
-      const wasRunning = Boolean(spotifyManager?.isReady());
-      const result = await spotifyCache.clearCache({
-        beforeClear: async () => {
-          if (spotifyManager && wasRunning) {
-            await spotifyManager.stop();
-          }
-        },
-        afterClear: async () => {
-          if (spotifyManager && wasRunning) {
-            void spotifyManager.start();
-          }
-        },
-      });
-      res.json({
-        ok: true,
-        ...result,
-        freedFormatted: formatBytes(result.freedBytes),
-        stats: spotifyCache.getStats(),
-      });
-    } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
-    }
+  api.post('/spotify/cache/prune', (_req, res) => {
+    const result = cache.pruneUnused('spotify');
+    res.json({
+      ok: true,
+      ...result,
+      freedFormatted: formatBytes(result.freedBytes),
+      stats: cache.getSpotifyStats(),
+    });
   });
 
-  api.delete('/spotify/cache/file', (req, res) => {
-    if (!spotifyCache) {
-      res.status(400).json({ error: 'Spotify 快取服務未初始化。' });
-      return;
-    }
-    const rawPath =
-      typeof req.query.path === 'string'
-        ? req.query.path
-        : typeof req.body?.relativePath === 'string'
-          ? req.body.relativePath
-          : '';
-    if (!rawPath.trim()) {
-      res.status(400).json({ error: '請指定要刪除的 Spotify 快取檔案路徑。' });
-      return;
-    }
+  api.post('/spotify/cache/clear', (_req, res) => {
+    const result = cache.clearBucket('spotify');
+    res.json({
+      ok: true,
+      ...result,
+      freedFormatted: formatBytes(result.freedBytes),
+      stats: cache.getSpotifyStats(),
+    });
+  });
+
+  api.delete('/spotify/cache/:trackKey', (req, res) => {
     try {
-      const removed = spotifyCache.deleteEntry(rawPath);
-      res.json({ ok: removed, stats: spotifyCache.getStats() });
+      const removed = cache.deleteEntry(req.params.trackKey, 'spotify');
+      res.json({ ok: removed, stats: cache.getSpotifyStats() });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -1204,7 +1125,7 @@ export function createWebServer(deps: WebServerDeps) {
   });
 
   api.post('/cache/prune', (_req, res) => {
-    const result = cache.pruneUnused();
+    const result = cache.pruneUnused('youtube');
     res.json({
       ok: true,
       ...result,
@@ -1215,7 +1136,7 @@ export function createWebServer(deps: WebServerDeps) {
 
   api.delete('/cache/:trackKey', (req, res) => {
     try {
-      const removed = cache.deleteEntry(req.params.trackKey);
+      const removed = cache.deleteEntry(req.params.trackKey, 'youtube');
       res.json({ ok: removed, stats: cache.getStats() });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });

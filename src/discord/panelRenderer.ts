@@ -73,7 +73,7 @@ export function renderPlayerPanel(
         : `\`${formatDuration(snap.positionSec)}\` • 直播 / 未知長度`;
 
     const headerLines = [
-      `-# ${statusLabel}${snap.spotifyConnectActive ? ' • 🟢 Spotify Connect 投放中' : ''}${snap.playingDefaultPlaylist ? ' • 📻 預設播放清單' : ''} • ${snap.voiceChannelName ?? '未連線語音頻道'}`,
+      `-# ${statusLabel}${snap.playingDefaultPlaylist ? ' • 📻 預設播放清單' : ''} • ${snap.voiceChannelName ?? '未連線語音頻道'}`,
       `### ${formatTrackLink(track.title, track.url, 200)}`,
       `**作者**：${truncate(track.author, 80)}　｜　**點歌者**：${truncate(track.requesterName, 40)}`,
       timeText,
@@ -100,13 +100,11 @@ export function renderPlayerPanel(
     }
   } else {
     const idleLines = [
-      `-# ${statusLabel}${snap.spotifyConnectActive ? ' • 🟢 Spotify Connect 投放待命中' : ''} • ${snap.voiceChannelName ?? '未連線語音頻道'}`,
+      `-# ${statusLabel} • ${snap.voiceChannelName ?? '未連線語音頻道'}`,
       '### Discord Muse 音樂控制台',
-      snap.spotifyConnectActive
-        ? '🟢 **Spotify Connect 投放已開啟！**\n請於手機或電腦的官方 Spotify App 選擇本機器人裝置即可直接播放，或直接點歌切回佇列模式。'
-        : options.isControlChannel && settings.controlChannelDirectRequest
-          ? '目前沒有正在播放的歌曲。\n👇 **直接在此頻道輸入音樂連結或輸入歌名即可點歌！**'
-          : '目前沒有正在播放的歌曲。\n點擊下方「🔗 貼上連結點歌」或使用 `/play` 開始播放。',
+      options.isControlChannel && settings.controlChannelDirectRequest
+        ? '目前沒有正在播放的歌曲。\n👇 **直接在此頻道輸入音樂連結或輸入歌名即可點歌！**'
+        : '目前沒有正在播放的歌曲。\n點擊下方「🔗 貼上連結點歌」或使用 `/play` 開始播放。',
     ];
 
     if (snap.emptyLeaveAt) {

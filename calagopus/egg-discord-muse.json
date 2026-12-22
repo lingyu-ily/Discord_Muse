@@ -23,7 +23,7 @@
   },
   "scripts": {
     "installation": {
-      "script": "#!/bin/bash\nset -e\n\napt-get update -y\napt-get install -y git curl ca-certificates tar\n\nmkdir -p /mnt/server/data/bin /mnt/server/data/cache /mnt/server/data/spotify /mnt/server/data/spotify-cache\ncd /mnt/server\n\nif [ -n \"${GIT_REPO}\" ]; then\n  if [ ! -d /mnt/server/.git ]; then\n    git clone --branch \"${GIT_BRANCH:-main}\" --single-branch \"${GIT_REPO}\" /mnt/server/tmp_clone\n    cp -a /mnt/server/tmp_clone/. /mnt/server/\n    rm -rf /mnt/server/tmp_clone\n  else\n    git fetch origin \"${GIT_BRANCH:-main}\"\n    git reset --hard \"origin/${GIT_BRANCH:-main}\"\n  fi\nfi\n\nARCH=$(uname -m)\nif [ \"$ARCH\" = \"aarch64\" ] || [ \"$ARCH\" = \"arm64\" ]; then\n  YTDLP_ASSET=\"yt-dlp_linux_aarch64\"\n  GOLIBRESPOT_ASSET=\"go-librespot_linux_arm64.tar.gz\"\nelse\n  YTDLP_ASSET=\"yt-dlp_linux\"\n  GOLIBRESPOT_ASSET=\"go-librespot_linux_x86_64.tar.gz\"\nfi\n\necho \"Downloading yt-dlp (${YTDLP_ASSET})...\"\ncurl -fsSL \"https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YTDLP_ASSET}\" -o /mnt/server/data/bin/yt-dlp\nchmod +x /mnt/server/data/bin/yt-dlp\n\necho \"Downloading go-librespot (${GOLIBRESPOT_ASSET})...\"\ncurl -fsSL \"https://github.com/devgianlu/go-librespot/releases/latest/download/${GOLIBRESPOT_ASSET}\" -o /tmp/go-librespot.tar.gz\ntar -xzf /tmp/go-librespot.tar.gz -C /mnt/server/data/bin go-librespot\nchmod +x /mnt/server/data/bin/go-librespot\nrm -f /tmp/go-librespot.tar.gz\n\nif [ -f /mnt/server/package.json ]; then\n  npm install\n  if [ -f /mnt/server/node_modules/ffmpeg-static/install.js ] && [ ! -f /mnt/server/node_modules/ffmpeg-static/ffmpeg ]; then\n    node /mnt/server/node_modules/ffmpeg-static/install.js\n  fi\n  if [ -d /mnt/server/web ]; then\n    npm --prefix /mnt/server/web install\n  fi\n  npm run build\nfi\n\necho \"Discord Muse installation complete!\"",
+      "script": "#!/bin/bash\nset -e\n\napt-get update -y\napt-get install -y git curl ca-certificates\n\nmkdir -p /mnt/server/data/bin /mnt/server/data/cache /mnt/server/data/spotify /mnt/server/data/spotify-cache\ncd /mnt/server\n\nif [ -n \"${GIT_REPO}\" ]; then\n  if [ ! -d /mnt/server/.git ]; then\n    git clone --branch \"${GIT_BRANCH:-main}\" --single-branch \"${GIT_REPO}\" /mnt/server/tmp_clone\n    cp -a /mnt/server/tmp_clone/. /mnt/server/\n    rm -rf /mnt/server/tmp_clone\n  else\n    git fetch origin \"${GIT_BRANCH:-main}\"\n    git reset --hard \"origin/${GIT_BRANCH:-main}\"\n  fi\nfi\n\nARCH=$(uname -m)\nif [ \"$ARCH\" = \"aarch64\" ] || [ \"$ARCH\" = \"arm64\" ]; then\n  YTDLP_ASSET=\"yt-dlp_linux_aarch64\"\nelse\n  YTDLP_ASSET=\"yt-dlp_linux\"\nfi\n\necho \"Downloading yt-dlp (${YTDLP_ASSET})...\"\ncurl -fsSL \"https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YTDLP_ASSET}\" -o /mnt/server/data/bin/yt-dlp\nchmod +x /mnt/server/data/bin/yt-dlp\n\nif [ -f /mnt/server/package.json ]; then\n  npm install\n  if [ -f /mnt/server/node_modules/ffmpeg-static/install.js ] && [ ! -f /mnt/server/node_modules/ffmpeg-static/ffmpeg ]; then\n    node /mnt/server/node_modules/ffmpeg-static/install.js\n  fi\n  if [ -d /mnt/server/web ]; then\n    npm --prefix /mnt/server/web install\n  fi\n  npm run build\nfi\n\necho \"Discord Muse installation complete!\"",
       "container": "node:24-bookworm-slim",
       "entrypoint": "bash"
     }
@@ -130,8 +130,8 @@
       "field_type": "text"
     },
     {
-      "name": "Enable Spotify Direct Engine",
-      "description": "是否啟用 go-librespot 直連 Spotify 音訊引擎（1 啟用 / 0 停用；需搭配 Spotify Premium 帳號完成裝置授權）。",
+      "name": "Enable Spotify Native Downloader",
+      "description": "是否啟用 Spotify 原生音訊下載引擎（1 啟用 / 0 停用；透過 @sonn-audio/node-librespot 下載後由內部播放器統一播放，不搶占帳號播放狀態）。",
       "env_variable": "SPOTIFY_ENABLED",
       "default_value": "1",
       "user_viewable": true,
@@ -140,18 +140,8 @@
       "field_type": "text"
     },
     {
-      "name": "Spotify Connect Device Name",
-      "description": "在官方 Spotify App 裝置清單中顯示的投放裝置名稱。",
-      "env_variable": "SPOTIFY_DEVICE_NAME",
-      "default_value": "Discord Muse",
-      "user_viewable": true,
-      "user_editable": true,
-      "rules": "required|string|max:64",
-      "field_type": "text"
-    },
-    {
       "name": "Spotify Audio Bitrate",
-      "description": "Spotify 直連串流位元率（96、160 或 320 kbps）。",
+      "description": "Spotify 原生下載音質位元率（96、160 或 320 kbps）。",
       "env_variable": "SPOTIFY_BITRATE",
       "default_value": "320",
       "user_viewable": true,
@@ -160,18 +150,8 @@
       "field_type": "text"
     },
     {
-      "name": "Spotify Auth Mode",
-      "description": "Spotify Premium 授權方式：device_auth（無頭裝置授權連結，推薦）或 zeroconf（區網自動探索）。",
-      "env_variable": "SPOTIFY_AUTH_MODE",
-      "default_value": "device_auth",
-      "user_viewable": true,
-      "user_editable": true,
-      "rules": "required|in:device_auth,zeroconf",
-      "field_type": "text"
-    },
-    {
       "name": "Spotify Cache Max Size (MB)",
-      "description": "Spotify 獨立加密音訊快取容量上限（儲存於 data/spotify-cache/，與 YouTube 緩存分開管理）。",
+      "description": "Spotify 獨立音訊快取容量上限（儲存於 data/spotify-cache/，與 YouTube 緩存分開管理，支援 LRU 與 EBU R128）。",
       "env_variable": "SPOTIFY_CACHE_MAX_SIZE_MB",
       "default_value": "1024",
       "user_viewable": true,

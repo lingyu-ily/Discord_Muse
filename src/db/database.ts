@@ -87,6 +87,7 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
 
     CREATE TABLE IF NOT EXISTS cache_entries (
       track_key TEXT PRIMARY KEY,
+      cache_bucket TEXT NOT NULL DEFAULT 'youtube',
       source_url TEXT NOT NULL,
       title TEXT NOT NULL,
       author TEXT NOT NULL,
@@ -146,6 +147,17 @@ export function openSqliteDatabase(dbPath: string): DatabaseSync {
   if (!globalCols.some((c) => c.name === 'spotify_cache_max_size_mb')) {
     db.exec('ALTER TABLE global_settings ADD COLUMN spotify_cache_max_size_mb INTEGER NOT NULL DEFAULT 1024');
   }
+
+  const cacheCols = db
+    .prepare('PRAGMA table_info(cache_entries)')
+    .all() as Array<{ name: string }>;
+  if (!cacheCols.some((c) => c.name === 'cache_bucket')) {
+    db.exec("ALTER TABLE cache_entries ADD COLUMN cache_bucket TEXT NOT NULL DEFAULT 'youtube'");
+    db.exec("UPDATE cache_entries SET cache_bucket = 'spotify' WHERE track_key LIKE 'sp_%'");
+  }
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_cache_bucket_last_accessed ON cache_entries(cache_bucket, last_accessed_at ASC)',
+  );
 
   const guildCols = db
     .prepare('PRAGMA table_info(guild_settings)')

@@ -75,7 +75,7 @@ const TOGGLE_META: Record<
 const SOURCE_MODE_ORDER: PlaybackSourceMode[] = ['youtube', 'spotify', 'dual'];
 const SOURCE_MODE_META: Record<PlaybackSourceMode, { label: string; shortLabel: string; emoji: string }> = {
   youtube: { label: 'YouTube 模式（預設）', shortLabel: 'YouTube', emoji: '▶️' },
-  spotify: { label: 'Spotify 模式（純直連）', shortLabel: 'Spotify', emoji: '🟢' },
+  spotify: { label: 'Spotify 模式（原生下載）', shortLabel: 'Spotify', emoji: '🟢' },
   dual: { label: '雙模式（YouTube + Spotify）', shortLabel: '雙模式', emoji: '🔀' },
 };
 

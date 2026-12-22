@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { PlaylistEntry, PlaylistInspection, Track } from '../types/music.js';
-import type { GoLibrespotClient, GoLibrespotContextTrack } from './goLibrespotClient.js';
 import { analyzeInputUrl, buildTrackKey, type SpotifyResourceType } from './playlistUrl.js';
+import type { SpotifyCatalogClient, SpotifyContextTrack } from './spotifyAudioEngine.js';
 
 export interface SpotifyTrackMeta {
   id: string;
@@ -16,7 +16,7 @@ export interface SpotifyTrackMeta {
 }
 
 export interface SpotifyServiceOptions {
-  client?: Pick<GoLibrespotClient, 'getContextTracks' | 'searchTracks'> | null;
+  client?: SpotifyCatalogClient | null;
   isClientReady?: () => boolean;
   fetchImpl?: typeof fetch;
 }
@@ -201,7 +201,7 @@ export function extractSpotifyEmbedCollectionThumbnail(html: string): string | n
 }
 
 export function mapContextTrackToPlaylistEntry(
-  item: GoLibrespotContextTrack,
+  item: SpotifyContextTrack,
   index: number,
   fallbackThumb: string | null = null,
 ): PlaylistEntry | null {
@@ -233,7 +233,7 @@ export function mapContextTrackToPlaylistEntry(
 
 export class SpotifyService {
   private readonly fetchImpl: typeof fetch;
-  private readonly client: Pick<GoLibrespotClient, 'getContextTracks' | 'searchTracks'> | null;
+  private readonly client: SpotifyCatalogClient | null;
   private readonly isClientReady: () => boolean;
   private readonly trackThumbnailCache = new Map<string, string>();
 
@@ -436,7 +436,7 @@ export class SpotifyService {
     const uri = `spotify:${type}:${id}`;
     const canonicalUrl = `https://open.spotify.com/${type}/${id}`;
 
-    // Try authenticated go-librespot local API first (supports private playlists & >100 tracks)
+    // Try authenticated Spotify native engine first (supports private playlists & >100 tracks)
     if (this.client && this.isClientReady()) {
       try {
         const rawTracks = await this.client.getContextTracks(uri);
@@ -508,7 +508,7 @@ export class SpotifyService {
     if (!trimmed) return [];
     if (!this.client || !this.isClientReady()) {
       throw new Error(
-        'Spotify 直連引擎尚未連線就緒，無法搜尋 Spotify 曲庫（請先完成 Spotify Premium 裝置授權，或改貼 Spotify 連結）。',
+        'Spotify 原生下載引擎尚未登入就緒，無法搜尋 Spotify 曲庫（請先於網頁「全域設定」完成 Spotify Premium OAuth 授權，或改貼 Spotify 連結）。',
       );
     }
 
@@ -520,7 +520,7 @@ export class SpotifyService {
         .map((e, idx) => ({ ...e, index: idx }));
     } catch (err) {
       throw new Error(
-        `Spotify 曲庫搜尋暫時無法使用（${(err as Error).message}）。請改貼 Spotify 連結或使用 Spotify App 直接投放。`,
+        `Spotify 曲庫搜尋暫時無法使用（${(err as Error).message}）。請改貼 Spotify 連結點歌。`,
       );
     }
   }

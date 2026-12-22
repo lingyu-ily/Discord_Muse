@@ -5,8 +5,8 @@
 ## 核心功能
 
 - **Discord 完整指令與 UI 控制**：支援 `/play`、`/search`、`/spotify`、`/pause`、`/resume`、`/skip`、`/previous`、`/stop`、`/seek`、`/volume`、`/loop`、`/shuffle`、`/nowplaying`、`/queue`、`/remove`、`/move`、`/clear`、`/join`、`/leave`、`/cache`、`/setup-channel`、`/settings`。
-- **三段式播放音源模式 & 直連 Spotify 原始音訊**：預設為 **YouTube 模式**，各伺服器可於 `/settings playback`、快速設定面板或網頁後台切換為 **Spotify 模式** 或 **雙模式（YouTube + Spotify 混排）**。透過內嵌 `go-librespot` 搭配 Spotify Premium 帳號直接串流最高 320 kbps Spotify 原始音訊（不經過 YouTube 配對），同時支援機器人佇列點歌、Spotify 曲庫搜尋與官方 Spotify App **Spotify Connect 雙向投放**。
-- **YouTube 與 Spotify 獨立快取管理**：YouTube 預先緩存存放於 `data/cache/`，Spotify 原生加密快取獨立存放於 `data/spotify-cache/`，具備各自的開關、容量上限、統計與清理入口（`/cache` 與網頁「全域設定」）。
+- **三段式播放音源模式 & 統一內部播放器（無搶占 Spotify 原生下載）**：預設為 **YouTube 模式**，各伺服器可於 `/settings playback`、快速設定面板或網頁後台切換為 **Spotify 模式** 或 **雙模式（YouTube + Spotify 混排）**。透過內建 `@sonn-audio/node-librespot` 搭配 Spotify Premium 帳號直接下載最高 320 kbps Spotify 原始音檔（不經過 YouTube 配對、**不啟動 Spotify Connect 裝置、完全不搶占帳號目前播放狀態**），下載完成後統一交由內部 `FFmpeg → PcmMixerStream` 管線播放，完整支援多伺服器同時播放、背景預先緩存、EBU R128 2-pass 標準化音量、Crossfade 與精準 Seek。
+- **YouTube 與 Spotify 獨立雙桶快取管理**：YouTube 預先緩存存放於 `data/cache/`，Spotify 下載快取獨立存放於 `data/spotify-cache/`，具備各自的開關、容量上限、LRU 淘汰、佇列保護與清理入口（`/cache` 與網頁「全域設定」）。
 - **常駐播放狀態控制頻道**：透過 `/setup-channel` 或網頁一鍵部署即時更新的播放器面板，並預設開啟「直接於頻道底部輸入欄貼入連結即自動點歌」並自動清理原訊息，維持面板常駐整潔。
 - **多組預設歌單**：在網頁「預設播放清單」新增、改名或刪除歌單，每份最多 500 首。選擇要編輯的歌單不會改變播放來源。按「設為使用中」，或在 Discord「管理佇列」的預設歌單選單切換，會替整個伺服器記住選擇。切換沿用 DJ 與同語音頻道限制，保留目前歌曲和點歌佇列。原有曲目在升級後會自動歸入「預設歌單」。
 - **預設歌單指令**：`/default-playlist view`、`add`、`remove`、`clear`、`play` 作用於使用中的歌單。`config` 的自動播放、播放順序與點歌插播設定由所有歌單共用。
@@ -27,7 +27,7 @@
 - Node.js **22.13+** 或 **24+**（使用內建 `node:sqlite`）
 - FFmpeg（系統已安裝或自動回退 `ffmpeg-static`）
 - `yt-dlp`（若系統未安裝，首次點歌會自動下載至 `data/bin/`）
-- `go-librespot`（Linux / Docker / Calagopus 環境下直連 Spotify 原始音訊使用，系統未安裝時自動下載至 `data/bin/`；需 Spotify Premium 帳號於初次啟動透過裝置授權連結登入）
+- **Spotify 原生音訊下載引擎**：由 npm 依賴 `@sonn-audio/node-librespot` 內建跨平台預編譯 N-API 模組（支援 Windows / Linux x64 & arm64 / macOS），無需額外安裝外部執行檔；需 Spotify Premium 帳號於網頁「全域設定」完成一次 OAuth 授權。
 
 ### 安裝與啟動
 ```bash

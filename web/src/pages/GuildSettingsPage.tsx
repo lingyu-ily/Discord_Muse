@@ -138,7 +138,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           播放音源模式 (YouTube / Spotify / 雙模式)
         </div>
         <p className="text-xs text-slate-400">
-          預設為 YouTube 模式；切換為 Spotify 模式或雙模式後，可直接透過 go-librespot 串流 Spotify 原始音訊並支援 Spotify Connect App 投放。
+          預設為 YouTube 模式；切換為 Spotify 模式或雙模式後，系統會在背景下載 Spotify 原始音檔並由內部播放器統一播放（不搶占帳號目前播放狀態，且完整支援 Crossfade 與標準化音量）。
         </p>
         <div className="grid md:grid-cols-3 gap-3">
           {(
@@ -150,13 +150,13 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
               },
               {
                 value: 'spotify' as PlaybackSourceMode,
-                title: 'Spotify 模式（純直連）',
-                desc: '僅播放 Spotify 原始音訊、Spotify 曲庫搜尋與 Spotify Connect App 投放。',
+                title: 'Spotify 模式（原生下載）',
+                desc: '背景下載 Spotify 原始音訊至獨立快取並由內部播放器播放，支援 Spotify 曲庫搜尋。',
               },
               {
                 value: 'dual' as PlaybackSourceMode,
                 title: '雙模式（YouTube + Spotify）',
-                desc: '同時支援 YouTube 與 Spotify 直連混排、雙來源搜尋與 Spotify Connect 投放。',
+                desc: '同時支援 YouTube 與 Spotify 混排、雙來源搜尋、跨來源 Crossfade 與各自獨立快取。',
               },
             ]
           ).map((opt) => {

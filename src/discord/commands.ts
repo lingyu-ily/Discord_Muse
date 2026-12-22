@@ -201,17 +201,9 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
 
     new SlashCommandBuilder()
       .setName('spotify')
-      .setDescription('管理 Spotify 直連播放與 Spotify Connect 投放模式')
+      .setDescription('檢視 Spotify 原生下載引擎連線狀態與授權資訊')
       .addSubcommand((sub) =>
-        sub
-          .setName('connect')
-          .setDescription('加入你所在的語音頻道並開啟 Spotify Connect App 投放模式'),
-      )
-      .addSubcommand((sub) =>
-        sub.setName('disconnect').setDescription('關閉本伺服器的 Spotify Connect 投放模式'),
-      )
-      .addSubcommand((sub) =>
-        sub.setName('status').setDescription('檢視 Spotify 直連引擎連線狀態與裝置授權資訊'),
+        sub.setName('status').setDescription('檢視 Spotify 原生下載引擎連線狀態與 OAuth 授權資訊'),
       ),
 
     new SlashCommandBuilder()
@@ -274,7 +266,7 @@ export function buildSlashCommands(): RESTPostAPIChatInputApplicationCommandsJSO
               .setDescription('設定伺服器播放音源模式（預設 YouTube 模式）')
               .addChoices(
                 { name: 'YouTube 模式（預設）', value: 'youtube' },
-                { name: 'Spotify 模式（純直連）', value: 'spotify' },
+                { name: 'Spotify 模式（原生下載）', value: 'spotify' },
                 { name: '雙模式（YouTube + Spotify）', value: 'dual' },
               ),
           ),

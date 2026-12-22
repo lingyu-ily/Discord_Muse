@@ -8,16 +8,13 @@ import ffmpegStatic from 'ffmpeg-static';
 export class BinaryManager {
   private resolvedYtdlp: string | null = null;
   private resolvedFfmpeg: string | null = null;
-  private resolvedGoLibrespot: string | null = null;
   private downloadingYtdlp: Promise<string> | null = null;
-  private downloadingGoLibrespot: Promise<string> | null = null;
   private readonly tmpDir: string;
 
   constructor(
     private readonly binDir: string,
     private readonly configuredYtdlp: string = '',
     private readonly configuredFfmpeg: string = '',
-    private readonly configuredGoLibrespot: string = '',
   ) {
     fs.mkdirSync(this.binDir, { recursive: true });
     this.tmpDir = path.join(path.dirname(this.binDir), 'tmp');
@@ -156,106 +153,5 @@ export class BinaryManager {
 
     console.log(`[BinaryManager] yt-dlp 下載完成：${targetPath}`);
     return targetPath;
-  }
-
-  async resolveGoLibrespot(): Promise<string> {
-    if (this.resolvedGoLibrespot) return this.resolvedGoLibrespot;
-
-    if (
-      this.configuredGoLibrespot &&
-      this.isExecutableAvailable(this.configuredGoLibrespot, ['--version'])
-    ) {
-      this.resolvedGoLibrespot = this.configuredGoLibrespot;
-      return this.resolvedGoLibrespot;
-    }
-
-    const isWin = process.platform === 'win32';
-    const localBin = path.join(this.binDir, isWin ? 'go-librespot.exe' : 'go-librespot');
-
-    if (fs.existsSync(localBin) && this.isExecutableAvailable(localBin, ['--version'])) {
-      this.resolvedGoLibrespot = localBin;
-      return this.resolvedGoLibrespot;
-    }
-
-    if (this.isExecutableAvailable('go-librespot', ['--version'])) {
-      this.resolvedGoLibrespot = 'go-librespot';
-      return this.resolvedGoLibrespot;
-    }
-
-    if (process.platform !== 'linux') {
-      throw new Error(
-        `找不到 go-librespot 執行檔，且自動下載僅支援 Linux（目前系統：${process.platform}）。請手動安裝並設定 GOLIBRESPOT_PATH。`,
-      );
-    }
-
-    if (!this.downloadingGoLibrespot) {
-      this.downloadingGoLibrespot = this.downloadGoLibrespotBinary(localBin);
-    }
-    try {
-      this.resolvedGoLibrespot = await this.downloadingGoLibrespot;
-      return this.resolvedGoLibrespot;
-    } finally {
-      this.downloadingGoLibrespot = null;
-    }
-  }
-
-  private async downloadGoLibrespotBinary(targetPath: string): Promise<string> {
-    const arch = process.arch;
-    let assetName: string;
-    if (arch === 'arm64') {
-      assetName = 'go-librespot_linux_arm64.tar.gz';
-    } else if (arch === 'x64') {
-      assetName = 'go-librespot_linux_x86_64.tar.gz';
-    } else {
-      throw new Error(`不支援自動下載 go-librespot 的 CPU 架構：${arch}，請手動設定 GOLIBRESPOT_PATH。`);
-    }
-
-    const downloadUrl = `https://github.com/devgianlu/go-librespot/releases/latest/download/${assetName}`;
-    console.log(`[BinaryManager] 正在下載 go-librespot (${assetName})...`);
-
-    const response = await fetch(downloadUrl, {
-      redirect: 'follow',
-      signal: AbortSignal.timeout(120_000),
-    });
-    if (!response.ok || !response.body) {
-      throw new Error(
-        `自動下載 go-librespot 失敗 (HTTP ${response.status})，請手動安裝並設定 GOLIBRESPOT_PATH。`,
-      );
-    }
-
-    const archivePath = path.join(this.tmpDir, `${assetName}.${Date.now()}.part`);
-    const extractDir = path.join(this.tmpDir, `go-librespot-extract-${Date.now()}`);
-    fs.mkdirSync(extractDir, { recursive: true });
-
-    try {
-      const fileStream = fs.createWriteStream(archivePath);
-      await pipeline(Readable.fromWeb(response.body as never), fileStream);
-
-      const tarRes = spawnSync('tar', ['-xzf', archivePath, '-C', extractDir], {
-        stdio: 'pipe',
-        timeout: 30_000,
-      });
-      if (tarRes.status !== 0) {
-        const stderr = tarRes.stderr?.toString('utf8').trim() || '未知錯誤';
-        throw new Error(`解壓 go-librespot 失敗：${stderr}`);
-      }
-
-      const extractedBin = path.join(extractDir, 'go-librespot');
-      if (!fs.existsSync(extractedBin)) {
-        throw new Error('下載的 go-librespot 封裝內找不到 go-librespot 執行檔。');
-      }
-
-      fs.copyFileSync(extractedBin, targetPath);
-      fs.chmodSync(targetPath, 0o755);
-      console.log(`[BinaryManager] go-librespot 下載並安裝完成：${targetPath}`);
-      return targetPath;
-    } finally {
-      try {
-        fs.rmSync(archivePath, { force: true });
-        fs.rmSync(extractDir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup errors
-      }
-    }
   }
 }

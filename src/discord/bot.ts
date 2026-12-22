@@ -26,9 +26,8 @@ import {
   type VoiceState,
 } from 'discord.js';
 import type { CacheManager } from '../audio/cacheManager.js';
-import type { GoLibrespotManager } from '../audio/goLibrespotManager.js';
 import type { PlayerManager } from '../audio/playerManager.js';
-import type { SpotifyCacheService } from '../audio/spotifyCache.js';
+import type { SpotifyAudioEngine } from '../audio/spotifyAudioEngine.js';
 import { validateQueryForMode, type YtDlpService } from '../audio/ytdlp.js';
 import type { AppConfig } from '../config.js';
 import type { AppDatabase } from '../db/repositories.js';
@@ -117,8 +116,7 @@ export class DiscordBot {
     private readonly actionLogs: ActionLogService,
     private readonly panelManager: ControlPanelManager,
     private readonly presenceManager: PresenceManager,
-    private readonly spotifyManager: GoLibrespotManager | null = null,
-    private readonly spotifyCache: SpotifyCacheService | null = null,
+    private readonly spotifyEngine: SpotifyAudioEngine | null = null,
   ) {
     this.client = new Client({
       intents: [
@@ -1423,32 +1421,21 @@ export class DiscordBot {
         const target = (interaction.options.getString('target') ?? 'all') as 'all' | 'youtube' | 'spotify';
         if (act === 'status') {
           const ytStats = target === 'spotify' ? null : this.cache.getStats();
-          const spStats = target === 'youtube' ? null : (this.spotifyCache?.getStats() ?? null);
+          const spStats = target === 'youtube' ? null : this.cache.getSpotifyStats();
           await interaction.reply(toEphemeralV2(buildCacheStatusPayload(ytStats, spStats)));
         } else {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const parts: string[] = [];
           if (target === 'all' || target === 'youtube') {
-            const ytRes = this.cache.pruneUnused();
+            const ytRes = this.cache.pruneUnused('youtube');
             parts.push(
               `YouTube 緩存：清理 **${ytRes.removedCount}** 筆，釋放 **${formatBytes(ytRes.freedBytes)}**`,
             );
           }
-          if ((target === 'all' || target === 'spotify') && this.spotifyCache) {
-            const spRes = await this.spotifyCache.clearCache({
-              beforeClear: async () => {
-                if (this.spotifyManager?.isReady()) {
-                  await this.spotifyManager.stop();
-                }
-              },
-              afterClear: async () => {
-                if (this.spotifyManager) {
-                  void this.spotifyManager.start();
-                }
-              },
-            });
+          if (target === 'all' || target === 'spotify') {
+            const spRes = this.cache.clearBucket('spotify');
             parts.push(
-              `Spotify 快取：清理 **${spRes.removedCount}** 個檔案，釋放 **${formatBytes(spRes.freedBytes)}**`,
+              `Spotify 快取：清理 **${spRes.removedCount}** 首，釋放 **${formatBytes(spRes.freedBytes)}**`,
             );
           }
           const summary = parts.join('\n');
@@ -1948,47 +1935,42 @@ export class DiscordBot {
     interaction: ChatInputCommandInteraction,
     guildId: string,
     member: GuildMember,
-    actorName: string,
+    _actorName: string,
   ): Promise<void> {
     const sub = interaction.options.getSubcommand();
-    const player = this.players.getOrCreate(guildId);
     const settings = this.db.getGuildSettings(guildId);
 
     if (sub === 'status') {
-      const status = this.spotifyManager?.getStatus() ?? null;
+      const status = this.spotifyEngine?.getStatus() ?? null;
       const isManager = member.permissions.has(PermissionFlagsBits.ManageGuild);
       if (!status) {
-        await this.actionLogs.replyNotice(interaction, 'ℹ️ Spotify 直連模組尚未初始化。', 'idle');
+        await this.actionLogs.replyNotice(interaction, 'ℹ️ Spotify 原生下載模組尚未初始化。', 'idle');
         return;
       }
 
       const stateLabels: Record<typeof status.state, string> = {
         disabled: '已停用',
-        unsupported_os: '不支援目前作業系統（需 Linux / Docker）',
-        starting: '啟動中...',
-        awaiting_auth: '等待 Spotify Premium 裝置授權',
-        ready: '已連線就緒',
+        starting: '初始化中...',
+        awaiting_auth: '等待 Spotify Premium OAuth 授權',
+        ready: '已就緒（無搶占內部下載模式）',
         error: '錯誤',
       };
 
       const lines = [
-        `### 🟢 Spotify 直連引擎狀態`,
+        `### 🟢 Spotify 原生下載引擎狀態`,
         `**本伺服器音源模式**：\`${settings.playbackSourceMode}\``,
         `**引擎狀態**：${stateLabels[status.state]}`,
-        `**Spotify Connect 裝置名稱**：\`${status.deviceName}\` (${status.bitrate} kbps)`,
-        status.accountUsername ? `**已登入帳號**：\`${status.accountUsername}\`` : null,
-        status.activeGuildId
-          ? `**目前佔用伺服器**：${status.activeGuildId === guildId ? '本伺服器' : '其他伺服器'}（${status.activeMode === 'connect_cast' ? 'Spotify Connect 投放中' : '佇列直連播放中'}）`
-          : '**目前佔用伺服器**：無（待機中）',
+        `**下載音質**：${status.bitrate} kbps（下載至 \`data/spotify-cache\` 後由內部播放器統一播放，不搶占帳號播放狀態）`,
+        status.accountUsername ? `**已授權帳號**：\`${status.accountUsername}\`` : null,
+        `**背景下載佇列**：下載中 ${status.activeDownloads} / 排隊 ${status.pendingDownloads}`,
         status.lastError ? `**錯誤訊息**：${status.lastError}` : null,
       ].filter(Boolean);
 
       if (status.state === 'awaiting_auth') {
         if (isManager) {
-          if (status.pairingUrl) lines.push(`**授權連結**：${status.pairingUrl}`);
-          if (status.pairingCode) lines.push(`**配對碼**：\`${status.pairingCode}\``);
+          lines.push('👉 請前往網頁控制台「全域設定」點擊 Spotify OAuth 授權連結並貼回導向網址完成登入。');
         } else {
-          lines.push('⚠️ 需由具備「管理伺服器」權限的管理員完成 Spotify Premium 裝置授權。');
+          lines.push('⚠️ 需由具備管理員權限的使用者於網頁「全域設定」完成 Spotify Premium OAuth 授權。');
         }
       }
 
@@ -1997,61 +1979,6 @@ export class DiscordBot {
         lines.join('\n'),
         status.state === 'ready' ? 'success' : status.state === 'error' ? 'error' : 'warning',
       );
-      return;
-    }
-
-    const permErr = this.checkPlaybackControlAccess(member, guildId);
-    if (permErr) {
-      await this.actionLogs.replyNotice(interaction, permErr, 'warning');
-      return;
-    }
-
-    if (sub === 'connect') {
-      if (settings.playbackSourceMode === 'youtube') {
-        await this.actionLogs.replyNotice(
-          interaction,
-          '⚠️ 目前伺服器為「YouTube 模式」，請先至 `/settings playback` 或快速設定面板切換為「Spotify 模式」或「雙模式」後再開啟 Spotify Connect 投放。',
-          'warning',
-        );
-        return;
-      }
-
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const vc = await this.ensureUserVoiceAndJoin(member, guildId);
-      await player.startSpotifyConnectMode();
-      const deviceName = this.spotifyManager?.getStatus().deviceName ?? 'Discord Muse';
-
-      await this.actionLogs.log({
-        guildId,
-        actorId: interaction.user.id,
-        actorName,
-        source: 'discord',
-        action: '開啟 Spotify Connect 投放',
-        details: `已於語音頻道 ${vc.name} 開啟 Spotify Connect 投放模式（裝置：${deviceName}）`,
-      });
-      await this.actionLogs.replyFeedback(
-        interaction,
-        guildId,
-        `🟢 已於 **${vc.name}** 開啟 **Spotify Connect 投放模式**！請於官方 Spotify App 選擇裝置 \`${deviceName}\` 即可直接播放。`,
-      );
-      return;
-    }
-
-    if (sub === 'disconnect') {
-      if (!player.isSpotifyConnectActive()) {
-        await this.actionLogs.replyNotice(interaction, 'ℹ️ 本伺服器目前未開啟 Spotify Connect 投放模式。', 'idle');
-        return;
-      }
-      player.stopSpotifyConnectMode(true);
-      await this.actionLogs.log({
-        guildId,
-        actorId: interaction.user.id,
-        actorName,
-        source: 'discord',
-        action: '關閉 Spotify Connect 投放',
-        details: '已關閉 Spotify Connect 投放模式',
-      });
-      await this.actionLogs.replyFeedback(interaction, guildId, '⏹️ 已關閉 Spotify Connect 投放模式。');
     }
   }
 }

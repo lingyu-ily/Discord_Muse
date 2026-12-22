@@ -6,42 +6,19 @@ export type TrackFadeMode = 'sequential' | 'crossfade';
 
 export type PlaybackSourceMode = 'youtube' | 'spotify' | 'dual';
 
-export type SpotifyAuthMode = 'device_auth' | 'zeroconf';
+export type CacheBucket = 'youtube' | 'spotify';
 
-export type SpotifyDaemonState =
-  | 'disabled'
-  | 'unsupported_os'
-  | 'starting'
-  | 'awaiting_auth'
-  | 'ready'
-  | 'error';
-
-export type SpotifyPlaybackMode = 'idle' | 'queue_track' | 'connect_cast';
+export type SpotifyDaemonState = 'disabled' | 'starting' | 'awaiting_auth' | 'ready' | 'error';
 
 export interface SpotifyDaemonStatus {
   enabled: boolean;
-  supportedPlatform: boolean;
   state: SpotifyDaemonState;
-  deviceName: string;
-  authMode: SpotifyAuthMode;
   bitrate: number;
-  pairingUrl: string | null;
-  pairingCode: string | null;
+  authUrl: string | null;
   accountUsername: string | null;
   lastError: string | null;
-  activeGuildId: string | null;
-  activeMode: SpotifyPlaybackMode;
-}
-
-export interface SpotifyCacheEntryInfo {
-  relativePath: string;
-  fileSizeBytes: number;
-  modifiedAt: number;
-  trackKey?: string | null;
-  title?: string | null;
-  author?: string | null;
-  durationSec?: number | null;
-  url?: string | null;
+  activeDownloads: number;
+  pendingDownloads: number;
 }
 
 export interface SpotifyCacheStats {
@@ -50,7 +27,9 @@ export interface SpotifyCacheStats {
   totalBytes: number;
   maxBytes: number;
   fileCount: number;
-  entries: SpotifyCacheEntryInfo[];
+  activeDownloads: number;
+  pendingDownloads: number;
+  entries: Array<CacheEntry & { isProtected: boolean }>;
 }
 
 export type CacheState = 'idle' | 'queued' | 'downloading' | 'cached' | 'failed';
@@ -187,6 +166,7 @@ export interface GuildSettings {
 
 export interface CacheEntry {
   trackKey: string;
+  cacheBucket?: CacheBucket;
   sourceUrl: string;
   title: string;
   author: string;
@@ -240,6 +220,5 @@ export interface GuildPlayerSnapshot {
   trackFadeMode: TrackFadeMode;
   trackFadeSec: number;
   playbackSourceMode: PlaybackSourceMode;
-  spotifyConnectActive: boolean;
   updatedAt: number;
 }

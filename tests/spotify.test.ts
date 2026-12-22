@@ -1,30 +1,28 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
+import type { LibrespotSession } from '@sonn-audio/node-librespot';
 import { BinaryManager } from '../src/audio/binaryManager.js';
 import { CacheManager, type AudioDownloader } from '../src/audio/cacheManager.js';
-import { GoLibrespotClient, type GoLibrespotEvent } from '../src/audio/goLibrespotClient.js';
-import {
-  SpotifyPcmBridge,
-  buildGoLibrespotConfigYaml,
-  parseDeviceAuthLogLine,
-  parseTrackLoadErrorLogLine,
-} from '../src/audio/goLibrespotManager.js';
 import { PlayerManager } from '../src/audio/playerManager.js';
+import { analyzeInputUrl } from '../src/audio/playlistUrl.js';
 import {
   SpotifyService,
   parseSpotifyEmbedCollectionHtml,
   parseSpotifyEmbedTrackHtml,
 } from '../src/audio/spotify.js';
-import { SpotifyCacheService } from '../src/audio/spotifyCache.js';
-import { SpotifyPlaybackCoordinator } from '../src/audio/spotifyPlayback.js';
+import {
+  SPOTIFY_AUDIO_IV,
+  SpotifyAudioEngine,
+  decryptSpotifyAudioToFile,
+  findOggHeaderOffset,
+  parseOAuthCallbackInput,
+  type LibrespotBinding,
+} from '../src/audio/spotifyAudioEngine.js';
 import { YtDlpService, isTrackAllowedInMode, validateQueryForMode } from '../src/audio/ytdlp.js';
-import { analyzeInputUrl } from '../src/audio/playlistUrl.js';
 import { loadConfig } from '../src/config.js';
 import { AppDatabase } from '../src/db/repositories.js';
 import { ControlPanelManager } from '../src/discord/panelManager.js';
@@ -34,6 +32,17 @@ import { createWebServer } from '../src/web/server.js';
 
 function createTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'discord-muse-spotify-test-'));
+}
+
+function buildEncryptedSpotifyOgg(keyHex: string, payloadBytes: Buffer): Buffer {
+  const customHeader = Buffer.alloc(167, 0xaa);
+  const oggPlain = Buffer.concat([customHeader, Buffer.from('OggS', 'ascii'), payloadBytes]);
+  const cipher = crypto.createCipheriv(
+    'aes-128-ctr',
+    Buffer.from(keyHex, 'hex'),
+    SPOTIFY_AUDIO_IV,
+  );
+  return Buffer.concat([cipher.update(oggPlain), cipher.final()]);
 }
 
 test('playback source mode defaults to youtube and enforces youtube / spotify / dual rules', () => {
@@ -47,17 +56,14 @@ test('playback source mode defaults to youtube and enforces youtube / spotify / 
     const spAnalysis = analyzeInputUrl('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
     const searchAnalysis = analyzeInputUrl('YOASOBI 夜に駆ける');
 
-    // youtube mode: allows youtube & search, blocks spotify
     assert.equal(validateQueryForMode(ytAnalysis, 'youtube'), null);
     assert.equal(validateQueryForMode(searchAnalysis, 'youtube'), null);
     assert.ok(validateQueryForMode(spAnalysis, 'youtube')?.includes('YouTube 模式'));
 
-    // spotify mode: allows spotify & search, blocks youtube URL
     assert.equal(validateQueryForMode(spAnalysis, 'spotify'), null);
     assert.equal(validateQueryForMode(searchAnalysis, 'spotify'), null);
     assert.ok(validateQueryForMode(ytAnalysis, 'spotify')?.includes('Spotify 模式'));
 
-    // dual mode: allows both
     assert.equal(validateQueryForMode(ytAnalysis, 'dual'), null);
     assert.equal(validateQueryForMode(spAnalysis, 'dual'), null);
 
@@ -78,7 +84,215 @@ test('playback source mode defaults to youtube and enforces youtube / spotify / 
   }
 });
 
-test('Spotify cache is stored and cleared completely separately from YouTube cache', async () => {
+test('decryptSpotifyAudioToFile decrypts AES-128-CTR stream, strips 167-byte Spotify Ogg header, and reports progress', async () => {
+  const root = createTempDir();
+  const keyHex = '00112233445566778899aabbccddeeff';
+  const bodyPayload = Buffer.from('VORBIS_AUDIO_FRAME_DATA_'.repeat(64), 'utf8');
+  const encrypted = buildEncryptedSpotifyOgg(keyHex, bodyPayload);
+
+  const progressValues: number[] = [];
+  const mockFetch = (async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const half = Math.floor(encrypted.length / 2);
+        controller.enqueue(new Uint8Array(encrypted.subarray(0, half)));
+        controller.enqueue(new Uint8Array(encrypted.subarray(half)));
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-length': String(encrypted.length) },
+    });
+  }) as typeof fetch;
+
+  try {
+    assert.equal(findOggHeaderOffset(Buffer.concat([Buffer.alloc(167, 1), Buffer.from('OggS')])), 167);
+
+    const res = await decryptSpotifyAudioToFile({
+      cdnUrl: 'https://audio-fa.scdn.co/audio/test',
+      keyHex,
+      format: 'OGG_VORBIS_320',
+      cacheDir: root,
+      trackKey: 'sp_4cOdK2wGLETKBW3PvgPWqT',
+      onProgress: (pct) => progressValues.push(pct),
+      fetchImpl: mockFetch,
+    });
+
+    assert.ok(res.filePath.endsWith('sp_4cOdK2wGLETKBW3PvgPWqT.ogg'));
+    assert.equal(fs.existsSync(res.filePath), true);
+    const written = fs.readFileSync(res.filePath);
+    assert.equal(written.subarray(0, 4).toString('ascii'), 'OggS');
+    assert.deepEqual(written.subarray(4), bodyPayload);
+    assert.equal(res.fileSizeBytes, written.length);
+    assert.ok(progressValues.includes(100));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SpotifyAudioEngine completes PKCE OAuth, persists credentials, downloads with AudioKey code 2 retry, and queries catalog without Connect', async () => {
+  const root = createTempDir();
+  const spotifyDir = path.join(root, 'spotify');
+  const spCacheDir = path.join(root, 'spotify-cache');
+  const keyHex = 'ffeeddccbbaa99887766554433221100';
+  const bodyPayload = Buffer.from('DECRYPTED_TRACK_CONTENT_'.repeat(40), 'utf8');
+  const encrypted = buildEncryptedSpotifyOgg(keyHex, bodyPayload);
+
+  let resolveCalls = 0;
+  let sessionClosed = 0;
+
+  const fakeSession: LibrespotSession = {
+    streamTrack() {
+      throw new Error('streamTrack must not be called in unified download mode');
+    },
+    resolveAudioFile() {
+      throw new Error('use resolveAudioFileAsync');
+    },
+    async resolveAudioFileAsync({ uri }) {
+      resolveCalls++;
+      if (resolveCalls === 1) {
+        throw new Error('audio_key_error: Spotify refused audio key (code 2)');
+      }
+      assert.equal(uri, 'spotify:track:4cOdK2wGLETKBW3PvgPWqT');
+      return {
+        cdnUrl: 'https://cdn.spotify.test/file/123',
+        keyHex,
+        format: 'OGG_VORBIS_320',
+      };
+    },
+    async getTokens() {
+      return {
+        accessToken: 'first-party-bearer',
+        tokenType: 'Bearer',
+        clientToken: 'first-party-client-token',
+        expiresInMs: 3_600_000,
+      };
+    },
+    async close() {
+      sessionClosed++;
+    },
+  };
+
+  let createdWithCredPath = '';
+  const fakeBinding: LibrespotBinding = {
+    async loginWithAccessToken(token) {
+      assert.equal(token, 'oauth-access-token-xyz');
+      return {
+        username: 'premium_tester',
+        credentialsJson: JSON.stringify({ username: 'premium_tester', auth_data: 'blob' }),
+      };
+    },
+    async createSessionWithCredentials(credPath) {
+      createdWithCredPath = credPath;
+      return fakeSession;
+    },
+  };
+
+  const mockFetch = (async (input: string | URL) => {
+    const url = String(input);
+    if (url === 'https://accounts.spotify.com/api/token') {
+      return new Response(JSON.stringify({ access_token: 'oauth-access-token-xyz' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url === 'https://cdn.spotify.test/file/123') {
+      return new Response(new Uint8Array(encrypted), {
+        status: 200,
+        headers: { 'content-length': String(encrypted.length) },
+      });
+    }
+    if (url.startsWith('https://api.spotify.com/v1/search?')) {
+      return new Response(
+        JSON.stringify({
+          tracks: {
+            items: [
+              {
+                uri: 'spotify:track:7ouMYWpwJ422jRcDASZB7P',
+                name: 'Knights of Cydonia',
+                artists: [{ name: 'Muse' }],
+                duration_ms: 366000,
+                album: { name: 'Black Holes', images: [{ url: 'https://i.scdn.co/image/muse' }] },
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  const engine = new SpotifyAudioEngine({
+    enabled: true,
+    spotifyDir,
+    bitrate: 320,
+    enableLocalCallbackServer: false,
+    minRequestSpacingMs: 0,
+    retryBackoffMs: [15],
+    bindingLoader: async () => fakeBinding,
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    // Parse callback input formats
+    assert.deepEqual(parseOAuthCallbackInput('http://127.0.0.1:8898/login?code=abc&state=xyz'), {
+      code: 'abc',
+      state: 'xyz',
+    });
+    assert.deepEqual(parseOAuthCallbackInput('bare_code_123'), {
+      code: 'bare_code_123',
+      state: null,
+    });
+
+    await engine.start();
+    const awaiting = engine.getStatus();
+    assert.equal(awaiting.state, 'awaiting_auth');
+    assert.ok(awaiting.authUrl?.startsWith('https://accounts.spotify.com/authorize?'));
+
+    const stateParam = new URL(awaiting.authUrl!).searchParams.get('state')!;
+    // Wrong state is rejected
+    await assert.rejects(
+      () => engine.completeAuthCallback('http://127.0.0.1:8898/login?code=ok&state=wrong'),
+      /state 驗證不符/,
+    );
+
+    const readyStatus = await engine.completeAuthCallback(
+      `http://127.0.0.1:8898/login?code=auth_code_1&state=${encodeURIComponent(stateParam)}`,
+    );
+    assert.equal(readyStatus.state, 'ready');
+    assert.equal(readyStatus.accountUsername, 'premium_tester');
+    assert.equal(readyStatus.authUrl, null);
+    assert.ok(fs.existsSync(createdWithCredPath));
+
+    // Download retries once after code 2 AudioKey refusal and produces playable .ogg file
+    const dl = await engine.downloadAudio(
+      'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
+      spCacheDir,
+      'sp_4cOdK2wGLETKBW3PvgPWqT',
+    );
+    assert.equal(resolveCalls, 2);
+    assert.equal(fs.readFileSync(dl.filePath).subarray(0, 4).toString('ascii'), 'OggS');
+
+    // Catalog search uses session.getTokens() without Spotify Connect
+    const searchItems = await engine.searchTracks('Knights of Cydonia', 5);
+    assert.equal(searchItems.length, 1);
+    assert.equal(searchItems[0].uri, 'spotify:track:7ouMYWpwJ422jRcDASZB7P');
+    assert.equal(searchItems[0].name, 'Knights of Cydonia');
+
+    // Resetting credentials removes persisted file and returns to awaiting_auth
+    await engine.resetCredentials();
+    assert.equal(fs.existsSync(createdWithCredPath), false);
+    assert.equal(engine.getStatus().state, 'awaiting_auth');
+    assert.ok(sessionClosed >= 1);
+  } finally {
+    await engine.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Dual-bucket CacheManager isolates YouTube & Spotify caches, supports ephemeral Spotify playback, and preserves protected tracks', async () => {
   const root = createTempDir();
   const db = new AppDatabase(path.join(root, 'test.sqlite'), {
     cacheMaxSizeMb: 512,
@@ -88,8 +302,13 @@ test('Spotify cache is stored and cleared completely separately from YouTube cac
   const ytCacheDir = path.join(root, 'cache');
   const spCacheDir = path.join(root, 'spotify-cache');
 
+  // Seed a legacy go-librespot unindexed file in data/spotify-cache/ to confirm startup cleanup
+  fs.mkdirSync(path.join(spCacheDir, 'legacy_chunks'), { recursive: true });
+  fs.writeFileSync(path.join(spCacheDir, 'legacy_chunks', 'encrypted.bin'), Buffer.alloc(1024, 9));
+
   let ytDownloadCalled = 0;
-  const fakeDownloader: AudioDownloader = {
+  let spDownloadCalled = 0;
+  const fakeYtDownloader: AudioDownloader = {
     async downloadAudio(_url, dir, trackKey) {
       ytDownloadCalled++;
       const filePath = path.join(dir, `${trackKey}.opus`);
@@ -97,14 +316,26 @@ test('Spotify cache is stored and cleared completely separately from YouTube cac
       return { filePath, fileSizeBytes: 4096 };
     },
   };
-
-  const spCache = new SpotifyCacheService(db, spCacheDir);
+  const fakeSpDownloader: AudioDownloader = {
+    async downloadAudio(_url, dir, trackKey) {
+      spDownloadCalled++;
+      const filePath = path.join(dir, `${trackKey}.ogg`);
+      fs.writeFileSync(filePath, Buffer.alloc(8192, 2));
+      return { filePath, fileSizeBytes: 8192 };
+    },
+  };
 
   try {
-    const ytCache = new CacheManager(db, ytCacheDir, fakeDownloader, null);
+    const cache = new CacheManager(db, ytCacheDir, fakeYtDownloader, null, {
+      cacheDir: spCacheDir,
+      downloader: fakeSpDownloader,
+    });
 
-    // YouTube cache downloads YouTube track but skips Spotify track
-    await ytCache.ensureCached({
+    // Legacy unindexed go-librespot chunks are cleaned on startup
+    assert.equal(fs.existsSync(path.join(spCacheDir, 'legacy_chunks', 'encrypted.bin')), false);
+
+    // Download one YouTube track & two Spotify tracks into separate directories
+    const ytEntry = await cache.ensureCached({
       trackKey: 'yt_abc12345678',
       url: 'https://www.youtube.com/watch?v=abc12345678',
       title: 'YT Song',
@@ -112,59 +343,73 @@ test('Spotify cache is stored and cleared completely separately from YouTube cac
       durationSec: 120,
       thumbnail: null,
     });
-    const spRes = await ytCache.ensureCached({
+    const spEntry1 = await cache.ensureCached({
       trackKey: 'sp_4cOdK2wGLETKBW3PvgPWqT',
       url: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
-      title: 'Spotify Song',
+      title: 'Spotify Song 1',
       author: 'Spotify Artist',
       durationSec: 213,
       thumbnail: null,
     });
-    assert.equal(spRes, null);
-    assert.equal(ytDownloadCalled, 1);
-
-    // Seed encrypted cache files inside data/spotify-cache/ and associate metadata with active track
-    spCache.observePlayingTrack({
-      trackKey: 'sp_4cOdK2wGLETKBW3PvgPWqT',
-      title: 'Spotify Song',
-      author: 'Spotify Artist',
-      durationSec: 213,
-      url: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
+    const spEntry2 = await cache.ensureCached({
+      trackKey: 'sp_7ouMYWpwJ422jRcDASZB7P',
+      url: 'https://open.spotify.com/track/7ouMYWpwJ422jRcDASZB7P',
+      title: 'Spotify Song 2',
+      author: 'Muse',
+      durationSec: 366,
+      thumbnail: null,
     });
-    fs.mkdirSync(path.join(spCacheDir, 'files'), { recursive: true });
-    fs.writeFileSync(path.join(spCacheDir, 'files', 'chunk1.bin'), Buffer.alloc(8192, 9));
-    fs.writeFileSync(path.join(spCacheDir, 'files', 'chunk2.bin'), Buffer.alloc(2048, 7));
 
-    const spStats = spCache.getStats();
+    assert.equal(ytDownloadCalled, 1);
+    assert.equal(spDownloadCalled, 2);
+    assert.ok(ytEntry?.filePath.startsWith(ytCacheDir));
+    assert.ok(spEntry1?.filePath.startsWith(spCacheDir));
+    assert.ok(spEntry2?.filePath.startsWith(spCacheDir));
+
+    // Protect spEntry1 so clear/delete cannot remove an actively playing Spotify track
+    const protectedKeys = new Set<string>(['sp_4cOdK2wGLETKBW3PvgPWqT']);
+    cache.setProtectedKeysProvider(() => protectedKeys);
+
+    const ytStats = cache.getStats();
+    const spStats = cache.getSpotifyStats();
+    assert.equal(ytStats.fileCount, 1);
+    assert.equal(ytStats.totalBytes, 4096);
     assert.equal(spStats.enabled, true);
     assert.equal(spStats.maxBytes, 256 * 1024 * 1024);
     assert.equal(spStats.fileCount, 2);
-    assert.equal(spStats.totalBytes, 10240);
-    assert.equal(spStats.entries[0].title, 'Spotify Song');
-    assert.equal(spStats.entries[0].author, 'Spotify Artist');
+    assert.equal(spStats.totalBytes, 16384);
 
-    // Individual file delete works and rejects path traversal
-    assert.throws(() => spCache.deleteEntry('../cache/yt_abc12345678.opus'));
-    assert.equal(spCache.deleteEntry('files/chunk2.bin'), true);
-    assert.equal(spCache.getStats().fileCount, 1);
+    assert.throws(() => cache.deleteEntry('sp_4cOdK2wGLETKBW3PvgPWqT', 'spotify'), /保護|佇列/);
+    assert.equal(cache.deleteEntry('yt_abc12345678', 'spotify'), false);
 
-    // Clearing remaining Spotify cache does NOT remove YouTube cache
-    const cleared = await spCache.clearCache();
+    // Clearing Spotify bucket removes unprotected spEntry2, keeps protected spEntry1 and YouTube cache intact
+    const cleared = cache.clearBucket('spotify');
     assert.equal(cleared.removedCount, 1);
     assert.equal(cleared.freedBytes, 8192);
-    assert.equal(spCache.getStats().fileCount, 0);
-    assert.ok(ytCache.getCachedEntry('yt_abc12345678'), 'YouTube cache must remain intact');
+    assert.equal(cache.getSpotifyStats().fileCount, 1);
+    assert.ok(cache.getCachedEntry('yt_abc12345678'), 'YouTube cache must remain intact');
 
-    // Global settings update persists separate Spotify cache quota
-    const updatedGlobal = db.updateGlobalSettings({
-      spotifyCacheEnabled: false,
-      spotifyCacheMaxSizeMb: 768,
-    });
-    assert.equal(updatedGlobal.spotifyCacheEnabled, false);
-    assert.equal(updatedGlobal.spotifyCacheMaxSizeMb, 768);
-    assert.equal(updatedGlobal.cacheMaxSizeMb, 512);
+    // Disabling persistent Spotify cache still allows ephemeral playback download & auto cleanup
+    db.updateGlobalSettings({ spotifyCacheEnabled: false });
+    const ephemeral = await cache.ensureCached(
+      {
+        trackKey: 'sp_1111111111111111111111',
+        url: 'https://open.spotify.com/track/1111111111111111111111',
+        title: 'Ephemeral Spotify',
+        author: 'Artist',
+        durationSec: 180,
+        thumbnail: null,
+      },
+      5_000,
+      { allowEphemeral: true },
+    );
+    assert.ok(ephemeral);
+    assert.equal(fs.existsSync(ephemeral.filePath), true);
+
+    assert.equal(cache.cleanupEphemeral('sp_1111111111111111111111'), true);
+    assert.equal(fs.existsSync(ephemeral.filePath), false);
+    assert.equal(cache.getCachedEntry('sp_1111111111111111111111'), null);
   } finally {
-    spCache.dispose();
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -241,14 +486,13 @@ test('parseSpotifyEmbedTrackHtml & parseSpotifyEmbedCollectionHtml parse metadat
   assert.equal(inspection.entries[0].author, 'Artist A, Artist B');
   assert.equal(inspection.entries[0].trackKey, 'sp_1111111111111111111111');
   assert.equal(inspection.entries[1].index, 1);
-  // Playlist entries without per-track art remain null before per-track oEmbed enrichment (albums share cover)
   assert.equal(inspection.entries[1].thumbnail, null);
 
   const albumInspection = parseSpotifyEmbedCollectionHtml(plHtml, 'album', '1DFixLWuPkv3KT3TnV35m3');
   assert.equal(albumInspection.entries[0].thumbnail, 'https://i.scdn.co/image/cover');
 });
 
-test('SpotifyService expands short links, uses go-librespot context tracks & catalog search', async () => {
+test('SpotifyService expands short links, uses authenticated catalog client, and enriches embed playlist covers', async () => {
   const mockFetch = (async (input: string | URL) => {
     const url = String(input);
     if (url.includes('spotify.link/abc')) {
@@ -307,7 +551,6 @@ test('SpotifyService expands short links, uses go-librespot context tracks & cat
   assert.equal(searchRes[0].title, 'Match for Knights of Cydonia');
   assert.equal(searchRes[0].trackKey, 'sp_7ouMYWpwJ422jRcDASZB7P');
 
-  // Embed playlist fallback enriches each track with its own album cover via oEmbed instead of playlist cover
   const embedPlaylistPayload = {
     props: {
       pageProps: {
@@ -357,246 +600,7 @@ test('SpotifyService expands short links, uses go-librespot context tracks & cat
   assert.equal(enrichedPl.entries[1].thumbnail, 'https://i.scdn.co/image/song_b_cover');
 });
 
-test('go-librespot YAML config generator, device_auth log parser, and REST client work properly', async () => {
-  const yaml = buildGoLibrespotConfigYaml({
-    deviceName: 'Discord Muse',
-    bitrate: 320,
-    fifoPath: '/app/data/spotify/audio.fifo',
-    daemonPort: 3678,
-    authMode: 'device_auth',
-    cacheEnabled: true,
-    cacheMaxSizeMb: 1024,
-    cacheDir: '/app/data/spotify-cache',
-  });
-  assert.ok(yaml.includes('audio_backend: "pipe"'));
-  assert.ok(yaml.includes('disable_autoplay: true'));
-  assert.ok(yaml.includes('dir: "/app/data/spotify-cache"'));
-  assert.ok(yaml.includes('size_limit: "1024MB"'));
-  assert.ok(yaml.includes('search:\n  enabled: true'));
-
-  const trackErr = parseTrackLoadErrorLogLine(
-    'level=warning msg="skipping track: Spotify refused the audio key (code 2) for this playback context: spotify:track:5T33mYFJkVLsY2OzL6yTCt"',
-  );
-  assert.ok(trackErr);
-  assert.equal(trackErr.uri, 'spotify:track:5T33mYFJkVLsY2OzL6yTCt');
-  assert.equal(trackErr.code, 2);
-
-  const parsed = parseDeviceAuthLogLine(
-    'Please visit https://accounts.spotify.com/pair and enter code: AB12-CD34',
-  );
-  assert.ok(parsed);
-  assert.equal(parsed.pairingUrl, 'https://accounts.spotify.com/pair');
-  assert.equal(parsed.pairingCode, 'AB12-CD34');
-
-  // Verify GoLibrespotClient against a real local HTTP mock server
-  const calls: Array<{ method: string; url: string; body: string }> = [];
-  const server = http.createServer((req, res) => {
-    let body = '';
-    req.on('data', (c) => (body += c));
-    req.on('end', () => {
-      calls.push({ method: req.method ?? '', url: req.url ?? '', body });
-      if (req.url === '/status') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ username: 'premium_user', device_name: 'Discord Muse' }));
-        return;
-      }
-      res.writeHead(204);
-      res.end();
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-  const port = (server.address() as { port: number }).port;
-  try {
-    const client = new GoLibrespotClient({ baseUrl: `http://127.0.0.1:${port}` });
-    const status = await client.getStatus();
-    assert.equal(status.username, 'premium_user');
-    await client.play({ uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT' });
-    await client.seek(45_000);
-    await client.pause();
-    assert.equal(calls.length, 4);
-    assert.equal(calls[1].url, '/player/play');
-    assert.ok(calls[1].body.includes('spotify:track:4cOdK2wGLETKBW3PvgPWqT'));
-    assert.equal(calls[2].url, '/player/seek');
-  } finally {
-    server.close();
-  }
-});
-
-test('SpotifyPcmBridge forwards PCM with safe drain when detached, and Coordinator enforces single-guild lease', async () => {
-  const root = createTempDir();
-  const db = new AppDatabase(path.join(root, 'test.sqlite'));
-  db.updateGuildSettings('guild-A', { playbackSourceMode: 'spotify' });
-  db.updateGuildSettings('guild-B', { playbackSourceMode: 'dual' });
-  db.updateGuildSettings('guild-YT', { playbackSourceMode: 'youtube' });
-
-  const upstream = new PassThrough();
-  const bridge = new SpotifyPcmBridge(upstream);
-
-  const received: Buffer[] = [];
-  const sink = new Writable({
-    write(chunk: Buffer, _enc, cb) {
-      received.push(Buffer.from(chunk));
-      cb();
-    },
-  });
-
-  // Bytes written while detached are safely discarded without error
-  upstream.write(Buffer.from([1, 2, 3, 4]));
-  assert.equal(received.length, 0);
-
-  bridge.attachSink(sink);
-  upstream.write(Buffer.from([5, 6, 7, 8]));
-  await new Promise((r) => setImmediate(r));
-  assert.equal(received.length, 1);
-  assert.deepEqual(received[0], Buffer.from([5, 6, 7, 8]));
-  bridge.detachSink(sink);
-
-  // Coordinator tests
-  const fakeClient = Object.assign(new EventEmitter(), {
-    playedUris: [] as string[],
-    pausedCount: 0,
-    resumedCount: 0,
-    nextCount: 0,
-    prevCount: 0,
-    seeks: [] as number[],
-    async play(params: { uri: string }) {
-      this.playedUris.push(params.uri);
-    },
-    async pause() {
-      this.pausedCount++;
-    },
-    async resume() {
-      this.resumedCount++;
-    },
-    async next() {
-      this.nextCount++;
-    },
-    async prev() {
-      this.prevCount++;
-    },
-    async seek(ms: number) {
-      this.seeks.push(ms);
-    },
-    async getStatus() {
-      return { username: 'tester' };
-    },
-  });
-
-  const trackErrorBus = new EventEmitter();
-  const coordinator = new SpotifyPlaybackCoordinator({
-    db,
-    client: fakeClient,
-    pcmBridge: bridge,
-    isReady: () => true,
-    minPlaySpacingMs: 0,
-    code2RetryDelayMs: 20,
-    subscribeTrackLoadErrors: (listener) => {
-      trackErrorBus.on('err', listener);
-      return () => trackErrorBus.off('err', listener);
-    },
-  });
-
-  try {
-    // YouTube-mode guild is rejected
-    await assert.rejects(
-      () => coordinator.startTrackForGuild('guild-YT', 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT'),
-      /YouTube 模式/,
-    );
-
-    // Guild A starts queue track
-    const handleA = await coordinator.startTrackForGuild(
-      'guild-A',
-      'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
-    );
-    assert.equal(coordinator.getActiveGuildId(), 'guild-A');
-    assert.equal(coordinator.getActiveMode(), 'queue_track');
-    assert.equal(fakeClient.playedUris[0], 'spotify:track:4cOdK2wGLETKBW3PvgPWqT');
-
-    // Guild B is rejected while Guild A holds the single-account lease
-    await assert.rejects(
-      () => coordinator.startTrackForGuild('guild-B', 'https://open.spotify.com/track/7ouMYWpwJ422jRcDASZB7P'),
-      /其他伺服器使用中/,
-    );
-
-    // WS not_playing event ends Guild A's PCM stream gracefully
-    let streamEnded = false;
-    handleA.stream.on('end', () => {
-      streamEnded = true;
-    });
-    handleA.stream.resume();
-    fakeClient.emit('event', {
-      type: 'not_playing',
-      data: { uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT' },
-    } satisfies GoLibrespotEvent);
-    await new Promise((r) => setImmediate(r));
-    assert.equal(streamEnded, true);
-    handleA.cleanup();
-    assert.equal(coordinator.getActiveGuildId(), null);
-
-    // Code 2 refusal retries once after short backoff, then ends stream cleanly on second refusal
-    const handleRetry = await coordinator.startTrackForGuild(
-      'guild-A',
-      'https://open.spotify.com/track/5T33mYFJkVLsY2OzL6yTCt',
-    );
-    let retryEnded = false;
-    handleRetry.stream.on('end', () => {
-      retryEnded = true;
-    });
-    handleRetry.stream.resume();
-    const playsBefore = fakeClient.playedUris.length;
-    trackErrorBus.emit('err', {
-      uri: 'spotify:track:5T33mYFJkVLsY2OzL6yTCt',
-      code: 2,
-      message: 'code 2',
-    });
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(fakeClient.playedUris.length, playsBefore + 1);
-    assert.equal(retryEnded, false);
-    trackErrorBus.emit('err', {
-      uri: 'spotify:track:5T33mYFJkVLsY2OzL6yTCt',
-      code: 2,
-      message: 'code 2',
-    });
-    await new Promise((r) => setImmediate(r));
-    assert.equal(retryEnded, true);
-    handleRetry.cleanup();
-
-    // Guild B binds Connect Cast mode and receives live metadata + forwards next/prev
-    let connectTrackTitle = '';
-    coordinator.on('connectTrack', ({ track }) => {
-      connectTrackTitle = track.title;
-    });
-    const connectHandle = await coordinator.bindConnectGuild('guild-B');
-    assert.equal(coordinator.isConnectCastActive('guild-B'), true);
-
-    fakeClient.emit('event', {
-      type: 'metadata',
-      data: {
-        uri: 'spotify:track:7ouMYWpwJ422jRcDASZB7P',
-        name: 'Knights of Cydonia',
-        artist_names: ['Muse'],
-        duration: 366000,
-      },
-    } satisfies GoLibrespotEvent);
-    assert.equal(connectTrackTitle, 'Knights of Cydonia');
-
-    await coordinator.nextForConnectGuild('guild-B');
-    await coordinator.prevForConnectGuild('guild-B');
-    assert.equal(fakeClient.nextCount, 1);
-    assert.equal(fakeClient.prevCount, 1);
-
-    connectHandle.cleanup();
-    assert.equal(coordinator.isConnectCastActive('guild-B'), false);
-  } finally {
-    coordinator.dispose();
-    bridge.dispose();
-    db.close();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('Web API enforces guild playbackSourceMode and exposes independent Spotify cache & status endpoints', async () => {
+test('Web API enforces playbackSourceMode, exposes unified Spotify cache & OAuth endpoints, and removes Connect cast routes', async () => {
   const root = createTempDir();
   const config = loadConfig({
     DATA_DIR: root,
@@ -630,8 +634,17 @@ test('Web API enforces guild playbackSourceMode and exposes independent Spotify 
       )) as typeof fetch,
   });
   const ytdlp = new YtDlpService(binaries, () => '', spotifyService);
-  const cache = new CacheManager(db, config.cacheDir, ytdlp, null);
-  const spotifyCache = new SpotifyCacheService(db, config.spotifyCacheDir);
+  const fakeSpDownloader: AudioDownloader = {
+    async downloadAudio(_url, dir, trackKey) {
+      const filePath = path.join(dir, `${trackKey}.ogg`);
+      fs.writeFileSync(filePath, Buffer.alloc(2048, 5));
+      return { filePath, fileSizeBytes: 2048 };
+    },
+  };
+  const cache = new CacheManager(db, config.cacheDir, ytdlp, null, {
+    cacheDir: config.spotifyCacheDir,
+    downloader: fakeSpDownloader,
+  });
   const players = new PlayerManager(db, cache, ytdlp, binaries);
   const actionLogs = new ActionLogService(db);
   const panelManager = new ControlPanelManager(db, players);
@@ -646,7 +659,6 @@ test('Web API enforces guild playbackSourceMode and exposes independent Spotify 
     actionLogs,
     panelManager,
     presenceManager,
-    spotifyCache,
     bot: {
       isReady: () => true,
       listGuildSummaries: () => [
@@ -677,6 +689,14 @@ test('Web API enforces guild playbackSourceMode and exposes independent Spotify 
   };
 
   try {
+    // Removed Spotify Connect cast endpoints return 404
+    const connectRes = await fetch(`${baseUrl}/api/guilds/g1/spotify/connect`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(connectRes.status, 404);
+
     // Default mode is youtube -> Spotify URL is rejected
     const rejectRes = await fetch(`${baseUrl}/api/guilds/g1/player/resolve`, {
       method: 'POST',
@@ -715,13 +735,25 @@ test('Web API enforces guild playbackSourceMode and exposes independent Spotify 
     });
     assert.equal(rejectYt.status, 400);
 
-    // Independent Spotify cache endpoint works without touching YouTube cache
-    fs.writeFileSync(path.join(config.spotifyCacheDir, 'sample.cache'), Buffer.alloc(1024, 3));
+    // Independent Spotify cache endpoint works with trackKey & loudness metadata
+    await cache.ensureCached({
+      trackKey: 'sp_4cOdK2wGLETKBW3PvgPWqT',
+      url: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
+      title: 'Web Spotify Song',
+      author: 'Web Artist',
+      durationSec: 190,
+      thumbnail: null,
+    });
     const spCacheRes = await fetch(`${baseUrl}/api/spotify/cache`, { headers: authHeaders });
     assert.equal(spCacheRes.status, 200);
-    const spCacheJson = (await spCacheRes.json()) as { fileCount: number; totalBytes: number };
+    const spCacheJson = (await spCacheRes.json()) as {
+      fileCount: number;
+      totalBytes: number;
+      entries: Array<{ trackKey: string; isProtected: boolean }>;
+    };
     assert.equal(spCacheJson.fileCount, 1);
-    assert.equal(spCacheJson.totalBytes, 1024);
+    assert.equal(spCacheJson.totalBytes, 2048);
+    assert.equal(spCacheJson.entries[0].trackKey, 'sp_4cOdK2wGLETKBW3PvgPWqT');
 
     const clearRes = await fetch(`${baseUrl}/api/spotify/cache/clear`, {
       method: 'POST',
@@ -734,8 +766,9 @@ test('Web API enforces guild playbackSourceMode and exposes independent Spotify 
 
     const statusRes = await fetch(`${baseUrl}/api/spotify/status`, { headers: authHeaders });
     assert.equal(statusRes.status, 200);
-    const statusJson = (await statusRes.json()) as { state: string };
+    const statusJson = (await statusRes.json()) as { state: string; authUrl: string | null };
     assert.equal(statusJson.state, 'disabled');
+    assert.equal(statusJson.authUrl, null);
   } finally {
     await web.stop();
     players.shutdownAll();

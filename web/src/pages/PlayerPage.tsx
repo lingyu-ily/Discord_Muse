@@ -228,34 +228,6 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
     }
   };
 
-  const handleToggleSpotifyConnect = async () => {
-    if (!state) return;
-    try {
-      if (state.spotifyConnectActive) {
-        const res = await apiRequest<{ state: GuildPlayerSnapshot }>(
-          `/api/guilds/${guild.id}/spotify/disconnect`,
-          { method: 'POST' },
-        );
-        onStateChange(res.state);
-        onNotify('已關閉 Spotify Connect 投放模式', 'success');
-      } else {
-        const res = await apiRequest<{ state: GuildPlayerSnapshot }>(
-          `/api/guilds/${guild.id}/spotify/connect`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              voiceChannelId: state.voiceChannelId || selectedVoiceId || undefined,
-            }),
-          },
-        );
-        onStateChange(res.state);
-        onNotify('已開啟 Spotify Connect 投放模式！請於官方 Spotify App 選擇本裝置播放', 'success');
-      }
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
-    }
-  };
-
   const handlePasteClipboard = async () => {
     try {
       const text = await navigator.clipboard.readText();
@@ -495,11 +467,6 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
                     ? '雙模式'
                     : 'YouTube 模式'}
               </span>
-              {state?.spotifyConnectActive && (
-                <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                  🟢 Spotify Connect 投放中
-                </span>
-              )}
               {state?.pausedByEmptyChannel && (
                 <span className="text-amber-400 font-medium">頻道無人已暫停</span>
               )}
@@ -527,19 +494,6 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
           >
             {state?.voiceChannelId ? '切換頻道' : '加入語音'}
           </button>
-          {(state?.playbackSourceMode === 'spotify' || state?.playbackSourceMode === 'dual') && (
-            <button
-              type="button"
-              onClick={() => void handleToggleSpotifyConnect()}
-              className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
-                state.spotifyConnectActive
-                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
-                  : 'bg-slate-800 hover:bg-emerald-600/80 text-slate-200'
-              }`}
-            >
-              {state.spotifyConnectActive ? '🟢 關閉 Spotify 投放' : '🟢 開啟 Spotify 投放'}
-            </button>
-          )}
           {state?.voiceChannelId && (
             <button
               type="button"
