@@ -92,7 +92,9 @@ export class GuildPlayer extends EventEmitter {
   private readonly defaultSelector = new DefaultPlaylistSelector();
   private defaultPlaylistSuppressed = false;
   private consecutiveDefaultErrors = 0;
+  private consecutiveQueueErrors = 0;
   private pendingNextDefaultKey: string | null = null;
+  private cacheProgressEmitTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly emptyController: EmptyChannelController;
 
@@ -639,6 +641,7 @@ export class GuildPlayer extends EventEmitter {
     if (accepted.length > 0) {
       this.defaultPlaylistSuppressed = false;
       this.consecutiveDefaultErrors = 0;
+      this.consecutiveQueueErrors = 0;
     }
 
     if (playNow) {
@@ -647,8 +650,8 @@ export class GuildPlayer extends EventEmitter {
       this.queue.push(...accepted);
     }
 
-    // Trigger immediate background pre-caching for queued tracks
-    this.cache.schedulePreCache(accepted, playNow ? 1 : 10);
+    // Pre-cache only the upcoming window instead of flooding downloads for an entire 100+ track playlist
+    this.cache.schedulePreCache(this.queue.slice(0, 3), playNow ? 1 : 10);
     this.persistQueue();
 
     if (!this.currentTrack && this.connection && this.queue.length > 0) {
@@ -953,6 +956,7 @@ export class GuildPlayer extends EventEmitter {
       cleanup,
     });
     this.consecutiveDefaultErrors = 0;
+    this.consecutiveQueueErrors = 0;
 
     if (this.emptyController.getHumanCount() === 0) {
       this.audioPlayer.pause(true);
@@ -1006,11 +1010,29 @@ export class GuildPlayer extends EventEmitter {
     console.error(`[GuildPlayer ${this.guildId}] 無法播放 ${track.title}:`, errorMessage);
     if (track.defaultPlaylistId === this.db.activeDefaultPlaylistId(this.guildId)) {
       this.consecutiveDefaultErrors++;
+    } else if (!track.isDefaultPlaylist) {
+      this.consecutiveQueueErrors++;
     }
     this.emit('trackError', { guildId: this.guildId, track, error: errorMessage });
-    if (gen === this.playGeneration) {
-      await this.playNext();
+    if (gen !== this.playGeneration) return;
+
+    // Circuit breaker: stop skipping through the entire user queue when upstream (e.g. Spotify AesKey) is failing repeatedly
+    if (!track.isDefaultPlaylist && this.consecutiveQueueErrors >= 3 && this.queue.length > 0) {
+      console.warn(
+        `[GuildPlayer ${this.guildId}] 連續 ${this.consecutiveQueueErrors} 首佇列曲目載入失敗，已暫停自動跳歌並保留剩餘 ${this.queue.length} 首佇列。`,
+      );
+      this.currentTrack = null;
+      this.seekOffsetSec = 0;
+      this.status = 'idle';
+      this.suppressNextIdle = true;
+      this.audioPlayer.stop(true);
+      this.destroyMixerSession();
+      this.persistQueue();
+      this.emitState();
+      return;
     }
+
+    await this.playNext();
   }
 
   private async handlePrimaryApproachingEnd(deckId: number, remainingSec: number): Promise<void> {
@@ -1306,6 +1328,7 @@ export class GuildPlayer extends EventEmitter {
       if (this.connection && (this.queue.length > 0 || this.hasEnabledDefaultPlaylist())) {
         this.defaultPlaylistSuppressed = false;
         this.consecutiveDefaultErrors = 0;
+        this.consecutiveQueueErrors = 0;
         void this.playNext();
         return true;
       }
@@ -1613,11 +1636,21 @@ export class GuildPlayer extends EventEmitter {
     const matchesCurrent = this.currentTrack?.trackKey === trackKey;
     const matchesQueue = this.queue.some((t) => t.trackKey === trackKey);
     if (matchesCurrent || matchesQueue) {
-      this.emitState();
+      if (!this.cacheProgressEmitTimer) {
+        this.cacheProgressEmitTimer = setTimeout(() => {
+          this.cacheProgressEmitTimer = null;
+          this.emitState();
+        }, 120);
+        this.cacheProgressEmitTimer.unref?.();
+      }
     }
   }
 
   dispose(): void {
+    if (this.cacheProgressEmitTimer) {
+      clearTimeout(this.cacheProgressEmitTimer);
+      this.cacheProgressEmitTimer = null;
+    }
     this.emptyController.dispose();
     this.disconnect(false);
   }

@@ -69,6 +69,7 @@ export interface SpotifyAudioEngineConfig {
   enableLocalCallbackServer?: boolean;
   minRequestSpacingMs?: number;
   retryBackoffMs?: number[];
+  audioKeyCircuitCooldownMs?: number;
   bindingLoader?: () => Promise<LibrespotBinding>;
   fetchImpl?: typeof fetch;
 }
@@ -216,22 +217,12 @@ function isRetryableAudioKeyError(err: unknown): boolean {
   return (
     msg.includes('audio_key') ||
     msg.includes('audio key') ||
+    msg.includes('aeskey') ||
     msg.includes('code 2') ||
     msg.includes('rate') ||
     msg.includes('timeout') ||
     msg.includes('timed out') ||
     msg.includes('temporarily')
-  );
-}
-
-function isSessionConnectionError(err: unknown): boolean {
-  const msg = String((err as Error)?.message ?? err).toLowerCase();
-  return (
-    msg.includes('session') ||
-    msg.includes('closed') ||
-    msg.includes('disconnect') ||
-    msg.includes('broken pipe') ||
-    msg.includes('channel')
   );
 }
 
@@ -302,8 +293,8 @@ export async function decryptSpotifyAudioToFile(params: {
     }
   };
 
+  const reader = response.body.getReader();
   try {
-    const reader = response.body.getReader();
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -390,6 +381,13 @@ export async function decryptSpotifyAudioToFile(params: {
     onProgress?.(100);
     return { filePath: finalPath, fileSizeBytes: stat.size };
   } catch (err) {
+    prefixChunks = [];
+    prefixLength = 0;
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore
+    }
     try {
       outStream.destroy();
     } catch {
@@ -418,6 +416,7 @@ export class SpotifyAudioEngine extends EventEmitter implements AudioDownloader,
   private readonly enableLocalCallbackServer: boolean;
   private readonly minRequestSpacingMs: number;
   private readonly retryBackoffMs: number[];
+  private readonly audioKeyCircuitCooldownMs: number;
   private readonly bindingLoader: () => Promise<LibrespotBinding>;
   private readonly fetchImpl: typeof fetch;
 
@@ -431,6 +430,8 @@ export class SpotifyAudioEngine extends EventEmitter implements AudioDownloader,
   private lastError: string | null = null;
   private lastRequestAt = 0;
   private cooldownUntil = 0;
+  private precacheCooldownUntil = 0;
+  private consecutiveAudioKeyFailures = 0;
   private downloadChain: Promise<unknown> = Promise.resolve();
   private getQueueCounts: () => { activeDownloads: number; pendingDownloads: number } = () => ({
     activeDownloads: 0,
@@ -444,8 +445,9 @@ export class SpotifyAudioEngine extends EventEmitter implements AudioDownloader,
     this.clientId = cfg.clientId?.trim() || DEFAULT_SPOTIFY_CLIENT_ID;
     this.redirectUri = cfg.redirectUri?.trim() || DEFAULT_SPOTIFY_REDIRECT_URI;
     this.enableLocalCallbackServer = cfg.enableLocalCallbackServer ?? true;
-    this.minRequestSpacingMs = cfg.minRequestSpacingMs ?? 800;
-    this.retryBackoffMs = cfg.retryBackoffMs ?? [2_500, 6_000];
+    this.minRequestSpacingMs = cfg.minRequestSpacingMs ?? 2_000;
+    this.retryBackoffMs = cfg.retryBackoffMs ?? [4_000];
+    this.audioKeyCircuitCooldownMs = cfg.audioKeyCircuitCooldownMs ?? 30_000;
     this.fetchImpl = cfg.fetchImpl ?? fetch;
     this.bindingLoader =
       cfg.bindingLoader ??
@@ -772,6 +774,10 @@ export class SpotifyAudioEngine extends EventEmitter implements AudioDownloader,
     this.lastRequestAt = Date.now();
   }
 
+  getPreCacheCooldownRemainingMs(): number {
+    return Math.max(0, this.precacheCooldownUntil - Date.now());
+  }
+
   private async resolveAudioFileWithRetry(uri: string): Promise<ResolveAudioFileResult> {
     if (!this.isReady() || !this.session) {
       throw new Error(
@@ -779,7 +785,6 @@ export class SpotifyAudioEngine extends EventEmitter implements AudioDownloader,
       );
     }
 
-    let reconnected = false;
     const maxAttempts = this.retryBackoffMs.length + 1;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -790,31 +795,37 @@ export class SpotifyAudioEngine extends EventEmitter implements AudioDownloader,
       }
 
       try {
-        return await activeSession.resolveAudioFileAsync({
+        const result = await activeSession.resolveAudioFileAsync({
           uri,
           bitrate: this.cfg.bitrate,
         });
+        this.consecutiveAudioKeyFailures = 0;
+        this.precacheCooldownUntil = 0;
+        return result;
       } catch (err) {
         const message = (err as Error)?.message || String(err);
 
-        if (isSessionConnectionError(err) && !reconnected && fs.existsSync(this.credentialsPath)) {
-          reconnected = true;
-          try {
-            await this.connectWithStoredCredentials();
+        if (isRetryableAudioKeyError(err)) {
+          if (attempt < this.retryBackoffMs.length) {
+            const delayMs = this.retryBackoffMs[attempt];
+            this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + delayMs);
+            console.warn(
+              `[Spotify] 取得音訊金鑰暫時受限 (${uri})，將在 ${delayMs}ms 後重試 (${attempt + 1}/${this.retryBackoffMs.length})：${message}`,
+            );
+            await new Promise((r) => setTimeout(r, delayMs));
             continue;
-          } catch {
-            // fall through and report original error
           }
-        }
 
-        if (isRetryableAudioKeyError(err) && attempt < this.retryBackoffMs.length) {
-          const delayMs = this.retryBackoffMs[attempt];
-          this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + delayMs);
-          console.warn(
-            `[Spotify] 取得音訊金鑰暫時受限 (${uri})，將在 ${delayMs}ms 後重試 (${attempt + 1}/${this.retryBackoffMs.length})：${message}`,
-          );
-          await new Promise((r) => setTimeout(r, delayMs));
-          continue;
+          this.consecutiveAudioKeyFailures++;
+          if (this.consecutiveAudioKeyFailures >= 2) {
+            this.precacheCooldownUntil = Math.max(
+              this.precacheCooldownUntil,
+              Date.now() + this.audioKeyCircuitCooldownMs,
+            );
+            console.warn(
+              `[Spotify] 連續 ${this.consecutiveAudioKeyFailures} 首取得 AesKey 受限，背景預先緩存將冷卻 ${Math.round(this.audioKeyCircuitCooldownMs / 1000)} 秒以避開限流。`,
+            );
+          }
         }
 
         throw new Error(`無法取得 Spotify 音訊串流：${message}`);

@@ -432,6 +432,40 @@ test('Dual-bucket CacheManager isolates YouTube & Spotify caches, supports ephem
     assert.equal(cache.cleanupEphemeral('sp_1111111111111111111111'), true);
     assert.equal(fs.existsSync(ephemeral.filePath), false);
     assert.equal(cache.getCachedEntry('sp_1111111111111111111111'), null);
+
+    // Scheduling a 20-track Spotify playlist caps the lookahead precache window to 2 tracks
+    db.updateGlobalSettings({ spotifyCacheEnabled: true });
+    const releaseBlocker: Array<() => void> = [];
+    const slowSpDownloader: AudioDownloader = {
+      async downloadAudio(_url, dir, trackKey) {
+        await new Promise<void>((resolve) => releaseBlocker.push(resolve));
+        const filePath = path.join(dir, `${trackKey}.ogg`);
+        const content = buildValidOggPayload(Buffer.alloc(1024, 3));
+        fs.writeFileSync(filePath, content);
+        return { filePath, fileSizeBytes: content.length };
+      },
+    };
+    const cappedCache = new CacheManager(db, ytCacheDir, fakeYtDownloader, null, {
+      cacheDir: spCacheDir,
+      downloader: slowSpDownloader,
+    });
+    const bigPlaylist = Array.from({ length: 20 }, (_, i) => ({
+      trackKey: `sp_playlisttrack${String(i).padStart(7, '0')}`,
+      url: `https://open.spotify.com/track/${String(i).padStart(22, 'a')}`,
+      title: `Track ${i}`,
+      author: 'Artist',
+      durationSec: 200,
+      thumbnail: null,
+    }));
+    cappedCache.schedulePreCache(bigPlaylist, 10);
+    const counts = cappedCache.getSpotifyQueueCounts();
+    assert.equal(counts.activeDownloads + counts.pendingDownloads, 2);
+    assert.equal(counts.activeDownloads, 1);
+    assert.equal(counts.pendingDownloads, 1);
+    while (releaseBlocker.length > 0) {
+      releaseBlocker.shift()?.();
+      await new Promise((r) => setTimeout(r, 10));
+    }
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });

@@ -18,6 +18,9 @@ export function isSpotifyCacheTrack(track: Pick<Track, 'trackKey' | 'url'>): boo
   return track.trackKey.startsWith('sp_') || isSpotifyTrackUrl(track.url);
 }
 
+const MAX_SPOTIFY_PRECACHE_WINDOW = 2;
+const MAX_STATUS_MAP_ENTRIES = 200;
+
 export interface AudioDownloader {
   downloadAudio(
     url: string,
@@ -25,6 +28,7 @@ export interface AudioDownloader {
     trackKey: string,
     onProgress?: (percent: number) => void,
   ): Promise<{ filePath: string; fileSizeBytes: number }>;
+  getPreCacheCooldownRemainingMs?: () => number;
 }
 
 export interface SpotifyCacheBucketOptions {
@@ -55,6 +59,9 @@ export class CacheManager extends EventEmitter {
   private readonly progressMap = new Map<string, { state: CacheState; progress: number }>();
   private readonly lastErrorMap = new Map<string, string>();
   private readonly ephemeralKeys = new Set<string>();
+  private readonly loudnessQueue: Array<{ trackKey: string; filePath: string }> = [];
+  private loudnessRunning = false;
+  private spotifyCooldownTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly spotifyCacheDir: string | null;
   private readonly spotifyDownloader: AudioDownloader | null;
   private getProtectedKeys: () => Set<string> = () => new Set();
@@ -249,7 +256,8 @@ export class CacheManager extends EventEmitter {
       const track = tracks[i];
       const bucket = this.resolveBucket(track);
       if (!this.isBucketEnabled(bucket)) continue;
-      if (!this.getBucketDir(bucket) || !this.getBucketDownloader(bucket)) continue;
+      const downloader = this.getBucketDownloader(bucket);
+      if (!this.getBucketDir(bucket) || !downloader) continue;
 
       if (this.getCachedEntry(track.trackKey)) {
         this.ephemeralKeys.delete(track.trackKey);
@@ -263,10 +271,26 @@ export class CacheManager extends EventEmitter {
       const priority = basePriority + i;
       if (existing) {
         existing.priority = Math.min(existing.priority, priority);
-      } else {
-        queue.push({ track, priority });
-        this.emitProgress(track.trackKey, 'queued', 0);
+        touchedBuckets.add(bucket);
+        continue;
       }
+
+      if (bucket === 'spotify') {
+        // Keep only a small lookahead window for Spotify so pasting large playlists never floods AudioKey
+        const totalInFlight = this.activeDownloads.spotify.size + queue.length;
+        if (totalInFlight >= MAX_SPOTIFY_PRECACHE_WINDOW) {
+          queue.sort((a, b) => a.priority - b.priority);
+          const lowest = queue[queue.length - 1];
+          if (!lowest || priority >= lowest.priority) {
+            continue;
+          }
+          queue.pop();
+          this.progressMap.delete(lowest.track.trackKey);
+        }
+      }
+
+      queue.push({ track, priority });
+      this.emitProgress(track.trackKey, 'queued', 0);
       touchedBuckets.add(bucket);
     }
 
@@ -349,6 +373,20 @@ export class CacheManager extends EventEmitter {
     const downloader = this.getBucketDownloader(bucket);
     if (!dir || !downloader) return;
 
+    if (bucket === 'spotify') {
+      const cooldownMs = downloader.getPreCacheCooldownRemainingMs?.() ?? 0;
+      if (cooldownMs > 0) {
+        if (!this.spotifyCooldownTimer && this.pendingQueues.spotify.length > 0) {
+          this.spotifyCooldownTimer = setTimeout(() => {
+            this.spotifyCooldownTimer = null;
+            this.pumpQueue('spotify');
+          }, cooldownMs + 200);
+          this.spotifyCooldownTimer.unref?.();
+        }
+        return;
+      }
+    }
+
     const concurrency = this.getBucketConcurrency(bucket);
     const activeMap = this.activeDownloads[bucket];
     const queue = this.pendingQueues[bucket];
@@ -402,15 +440,15 @@ export class CacheManager extends EventEmitter {
           this.enforceQuota(bucket);
         }
 
-        // Measure EBU R128 loudness in background for high-precision 2-pass volume normalization
+        // Measure EBU R128 loudness in serialized background queue (max 1 FFmpeg process at a time)
         if (this.binaries) {
-          void this.analyzeLoudnessInBackground(entry.trackKey, entry.filePath);
+          this.enqueueLoudnessAnalysis(entry.trackKey, entry.filePath);
         }
 
         return entry;
       } catch (err) {
         const msg = (err as Error).message || String(err);
-        this.lastErrorMap.set(track.trackKey, msg);
+        this.setLastError(track.trackKey, msg);
         console.warn(`[CacheManager:${bucket}] 緩存失敗 (${track.title}):`, msg);
         this.emitProgress(track.trackKey, 'failed', 0);
         this.ephemeralKeys.delete(track.trackKey);
@@ -425,16 +463,41 @@ export class CacheManager extends EventEmitter {
     return promise;
   }
 
-  private async analyzeLoudnessInBackground(trackKey: string, filePath: string): Promise<void> {
-    if (!this.binaries || !fs.existsSync(filePath)) return;
+  private setLastError(trackKey: string, message: string): void {
+    if (this.lastErrorMap.size >= MAX_STATUS_MAP_ENTRIES) {
+      const oldest = this.lastErrorMap.keys().next().value;
+      if (oldest) this.lastErrorMap.delete(oldest);
+    }
+    this.lastErrorMap.set(trackKey, message);
+  }
+
+  private enqueueLoudnessAnalysis(trackKey: string, filePath: string): void {
+    if (!this.binaries || this.loudnessQueue.some((j) => j.trackKey === trackKey)) return;
+    this.loudnessQueue.push({ trackKey, filePath });
+    if (!this.loudnessRunning) {
+      void this.pumpLoudnessQueue();
+    }
+  }
+
+  private async pumpLoudnessQueue(): Promise<void> {
+    if (this.loudnessRunning) return;
+    this.loudnessRunning = true;
     try {
-      const ffmpeg = this.binaries.resolveFfmpeg();
-      const info = await measureFileLoudness(ffmpeg, filePath);
-      if (info) {
-        this.db.updateCacheLoudness(trackKey, info);
+      while (this.loudnessQueue.length > 0) {
+        const job = this.loudnessQueue.shift();
+        if (!job || !this.binaries || !fs.existsSync(job.filePath)) continue;
+        try {
+          const ffmpeg = this.binaries.resolveFfmpeg();
+          const info = await measureFileLoudness(ffmpeg, job.filePath);
+          if (info) {
+            this.db.updateCacheLoudness(job.trackKey, info);
+          }
+        } catch {
+          // Non-critical; single-pass loudnorm acts as automatic fallback
+        }
       }
-    } catch {
-      // Non-critical; single-pass loudnorm acts as automatic fallback
+    } finally {
+      this.loudnessRunning = false;
     }
   }
 
@@ -442,6 +505,10 @@ export class CacheManager extends EventEmitter {
     if (state === 'cached') {
       this.progressMap.delete(trackKey);
     } else {
+      if (!this.progressMap.has(trackKey) && this.progressMap.size >= MAX_STATUS_MAP_ENTRIES) {
+        const oldest = this.progressMap.keys().next().value;
+        if (oldest) this.progressMap.delete(oldest);
+      }
       this.progressMap.set(trackKey, { state, progress });
     }
     this.emit('progress', { trackKey, state, progress } satisfies CacheProgressEvent);
