@@ -11,6 +11,7 @@ import {
   ModalBuilder,
   Partials,
   PermissionFlagsBits,
+  RESTEvents,
   TextInputBuilder,
   TextInputStyle,
   type ButtonInteraction,
@@ -165,6 +166,7 @@ export class DiscordBot {
   async stop(): Promise<void> {
     this.ready = false;
     this.panelManager.detachClient();
+    this.presenceManager.detachClient();
     await this.client.destroy();
   }
 
@@ -230,6 +232,15 @@ export class DiscordBot {
   }
 
   private registerEventHandlers(): void {
+    this.client.rest.on(RESTEvents.RateLimited, (info) => {
+      const waitMs = Math.max(info.retryAfter ?? 0, info.timeToReset ?? 0);
+      if (info.global || waitMs >= 1000) {
+        console.warn(
+          `[Discord REST] 觸發速率限制: ${info.method} ${info.route} (target=${info.majorParameter}, scope=${info.scope}, wait=${waitMs}ms, global=${info.global})`,
+        );
+      }
+    });
+
     this.client.once(Events.ClientReady, (c) => {
       this.ready = true;
       console.log(`[Discord] 已登入為 ${c.user.tag}（服務 ${c.guilds.cache.size} 個伺服器）`);
