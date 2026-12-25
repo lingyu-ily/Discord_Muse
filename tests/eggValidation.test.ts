@@ -44,7 +44,14 @@ test('Calagopus PTDL_v2 Egg JSON is structurally valid and internally consistent
     );
   }
 
-  for (const requiredVar of ['DISCORD_TOKEN', 'DISCORD_CLIENT_ID', 'WEB_ADMIN_PASSWORD']) {
+  for (const requiredVar of [
+    'DISCORD_TOKEN',
+    'DISCORD_CLIENT_ID',
+    'FLUXER_TOKEN',
+    'FLUXER_INSTANCE_URL',
+    'FLUXER_PREFIX',
+    'WEB_ADMIN_PASSWORD',
+  ]) {
     assert.ok(definedVars.has(requiredVar), `Missing required egg variable ${requiredVar}`);
   }
 });

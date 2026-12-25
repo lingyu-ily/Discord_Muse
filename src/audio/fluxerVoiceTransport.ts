@@ -26,6 +26,22 @@ import {
 } from './pcmMixer.js';
 import type { VoiceTransport } from './voiceTransport.js';
 
+export const DEFAULT_FLUXER_AUDIO_BITRATE_KBPS = 256;
+export const MIN_FLUXER_AUDIO_BITRATE_KBPS = 48;
+export const MAX_FLUXER_AUDIO_BITRATE_KBPS = 510;
+
+const OPUS_SET_BITRATE_REQUEST = 4002;
+
+function clampFluxerBitrateKbps(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_FLUXER_AUDIO_BITRATE_KBPS;
+  }
+  return Math.max(
+    MIN_FLUXER_AUDIO_BITRATE_KBPS,
+    Math.min(MAX_FLUXER_AUDIO_BITRATE_KBPS, Math.round(value)),
+  );
+}
+
 export type FluxerVoiceConnectionLike = VoiceConnection | LiveKitRtcConnection;
 
 export interface FluxerVoiceTransportOptions {
@@ -36,6 +52,7 @@ export interface FluxerVoiceTransportOptions {
   channel: Parameters<VoiceManager['join']>[0];
   isStageChannel?: boolean;
   binaries?: BinaryManager;
+  audioBitrateKbps?: number;
 }
 
 interface LiveKitRoomHandle {
@@ -101,6 +118,7 @@ export class FluxerVoiceTransport extends EventEmitter implements VoiceTransport
   private readonly channel: FluxerVoiceTransportOptions['channel'];
   private readonly isStageChannel: boolean;
   private readonly binaries?: BinaryManager;
+  private readonly audioBitrateKbps: number;
 
   private connection: FluxerVoiceConnectionLike | null = null;
   private activeMixer: PcmMixerStream | null = null;
@@ -158,6 +176,7 @@ export class FluxerVoiceTransport extends EventEmitter implements VoiceTransport
     this.channel = options.channel;
     this.isStageChannel = Boolean(options.isStageChannel);
     this.binaries = options.binaries;
+    this.audioBitrateKbps = clampFluxerBitrateKbps(options.audioBitrateKbps);
   }
 
   async waitUntilReady(timeoutMs = 15_000): Promise<void> {
@@ -413,10 +432,17 @@ export class FluxerVoiceTransport extends EventEmitter implements VoiceTransport
     try {
       source = new AudioSource(PCM_SAMPLE_RATE, PCM_CHANNELS);
       track = LocalAudioTrack.createAudioTrack('audio', source);
-      const publishOpts = new TrackPublishOptions();
-      publishOpts.source = TrackSource.SOURCE_MICROPHONE;
+      const bitrateBps = this.audioBitrateKbps * 1000;
+      const publishOpts = new TrackPublishOptions({
+        source: TrackSource.SOURCE_MICROPHONE,
+        dtx: false,
+        red: false,
+        audioEncoding: {
+          maxBitrate: BigInt(bitrateBps),
+        },
+      });
       const pub = (await room.localParticipant!.publishTrack(track, publishOpts)) as
-        | { sid?: string }
+        | { sid?: string; info?: { audioFeatures?: number[] } }
         | undefined;
 
       if (this.destroyed || gen !== this.pumpGeneration) {
@@ -428,6 +454,15 @@ export class FluxerVoiceTransport extends EventEmitter implements VoiceTransport
       this.lkSource = source;
       this.lkTrack = track;
       this.lkTrackSid = typeof pub?.sid === 'string' ? pub.sid : null;
+
+      const audioFeatures = pub?.info?.audioFeatures;
+      if (Array.isArray(audioFeatures)) {
+        const hasStereo = audioFeatures.includes(0);
+        const hasNoDtx = audioFeatures.includes(1);
+        console.log(
+          `[FluxerVoice guild=${this.guildId}] LiveKit 音軌已發佈 (${this.audioBitrateKbps} kbps, stereo=${hasStereo}, noDtx=${hasNoDtx}, red=false)`,
+        );
+      }
 
       let emittedPlaying = false;
       let nextTickAt = Date.now();
@@ -455,11 +490,15 @@ export class FluxerVoiceTransport extends EventEmitter implements VoiceTransport
           PCM_SAMPLES_PER_FRAME,
         );
 
-        // Keep LiveKit playout queue tightly bounded (~60-120ms) so pause/seek/volume stay responsive
-        if (source.queuedDuration > 160) {
-          await source.waitForPlayout();
+        // Keep LiveKit playout queue smoothly bounded (~40-100ms) without draining to 0ms
+        if (source.queuedDuration > 120) {
+          const backoffMs = Math.min(
+            PCM_FRAME_MS * 2,
+            Math.max(PCM_FRAME_MS, source.queuedDuration - 60),
+          );
+          await sleep(backoffMs);
         } else if (source.queuedDuration > 80) {
-          await sleep(PCM_FRAME_MS);
+          await sleep(Math.round(PCM_FRAME_MS / 2));
         }
 
         if (this.destroyed || gen !== this.pumpGeneration) {
@@ -520,8 +559,10 @@ export class FluxerVoiceTransport extends EventEmitter implements VoiceTransport
           'pipe:0',
           '-c:a',
           'libopus',
+          '-application',
+          'audio',
           '-b:a',
-          '128k',
+          `${this.audioBitrateKbps}k`,
           '-frame_duration',
           '20',
           '-f',
@@ -589,6 +630,13 @@ export class FluxerVoiceTransport extends EventEmitter implements VoiceTransport
         readableHighWaterMark: 2,
         writableHighWaterMark: PCM_FRAME_BYTES,
       } as ConstructorParameters<typeof prism.opus.Encoder>[0]);
+
+      try {
+        (encoder as unknown as { applyEncoderCTL?: (ctl: number, value: number) => void })
+          .applyEncoderCTL?.(OPUS_SET_BITRATE_REQUEST, this.audioBitrateKbps * 1000);
+      } catch {
+        // ignore if underlying Opus binding doesn't support bitrate CTL
+      }
 
       this.udpPacedStream = pacedPcm;
       this.udpEncoder = encoder;

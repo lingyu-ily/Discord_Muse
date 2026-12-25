@@ -7,7 +7,7 @@
   "exported_at": "2026-12-07T00:00:00+00:00",
   "name": "Discord Muse Music Bot",
   "author": "admin@discord-muse.local",
-  "description": "Discord 音樂機器人，支援完整網頁控制後台、Discord 指令與常駐控制頻道、個人專屬佇列移除選單、&list= 合輯選單、EBU R128 標準化音量、持久化 LRU 預先緩存、頻道無人暫停與倒數退出，以及 Bot / 語音頻道 RPC 狀態顯示。",
+  "description": "Discord / Fluxer 雙平台音樂機器人，支援完整網頁控制後台、Discord Slash 指令與 Fluxer 前綴/表情反應控制面板、個人專屬佇列移除選單、&list= 合輯選單、EBU R128 標準化音量、持久化 LRU 預先緩存、頻道無人暫停與倒數退出，以及 Bot / 語音頻道 RPC 狀態顯示。",
   "features": null,
   "docker_images": {
     "Node.js 24 (Recommended)": "ghcr.io/pterodactyl/yolks:nodejs_24",
@@ -31,22 +31,22 @@
   "variables": [
     {
       "name": "Discord Bot Token",
-      "description": "Discord Developer Portal 取得的機器人 Token。",
+      "description": "選填（單跑 Fluxer 時可留空）：Discord Developer Portal 取得的機器人 Token。",
       "env_variable": "DISCORD_TOKEN",
       "default_value": "",
       "user_viewable": true,
       "user_editable": true,
-      "rules": "required|string",
+      "rules": "nullable|string",
       "field_type": "text"
     },
     {
       "name": "Discord Client ID",
-      "description": "Discord Application ID（用於自動註冊 Slash 指令）。",
+      "description": "選填（單跑 Fluxer 時可留空）：Discord Application ID（用於自動註冊 Slash 指令）。",
       "env_variable": "DISCORD_CLIENT_ID",
       "default_value": "",
       "user_viewable": true,
       "user_editable": true,
-      "rules": "required|string",
+      "rules": "nullable|string",
       "field_type": "text"
     },
     {
@@ -57,6 +57,56 @@
       "user_viewable": true,
       "user_editable": true,
       "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Fluxer Bot Token (Optional)",
+      "description": "選填：Fluxer 機器人 Token（可單獨啟用 Fluxer，或與 DISCORD_TOKEN 同時啟用雙平台共存模式）。",
+      "env_variable": "FLUXER_TOKEN",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Fluxer Instance URL (Optional)",
+      "description": "選填：自架 Fluxer 實例網址（透過 /.well-known/fluxer 自動探索端點；留空則連線官方 Fluxer）。",
+      "env_variable": "FLUXER_INSTANCE_URL",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Fluxer Command Prefix",
+      "description": "Fluxer 文字指令前綴（預設 !，並固定支援 @提及機器人 觸發指令）。",
+      "env_variable": "FLUXER_PREFIX",
+      "default_value": "!",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|max:16",
+      "field_type": "text"
+    },
+    {
+      "name": "Fluxer Audio Bitrate (kbps)",
+      "description": "Fluxer LiveKit 語音 Opus 目標音質位元率（單位 kbps，範圍 48-510，預設 256）。",
+      "env_variable": "FLUXER_AUDIO_BITRATE",
+      "default_value": "256",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|integer|min:48|max:510",
+      "field_type": "text"
+    },
+    {
+      "name": "Fluxer Stereo Signaling Proxy",
+      "description": "是否啟用本機 LiveKit 信令代理補齊 TF_STEREO 旗標以啟用真立體聲與 Opus 音樂模式（true / false，預設 true）。",
+      "env_variable": "FLUXER_STEREO_PROXY",
+      "default_value": "true",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|in:true,false,1,0",
       "field_type": "text"
     },
     {

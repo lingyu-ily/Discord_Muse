@@ -9,9 +9,10 @@ import { BinaryManager } from '../src/audio/binaryManager.js';
 import { CacheManager } from '../src/audio/cacheManager.js';
 import { FluxerVoiceTransport } from '../src/audio/fluxerVoiceTransport.js';
 import { GuildPlayer } from '../src/audio/guildPlayer.js';
-import { PCM_FRAME_BYTES, type PcmMixerStream } from '../src/audio/pcmMixer.js';
+import { PCM_FRAME_BYTES, PcmMixerStream } from '../src/audio/pcmMixer.js';
 import type { VoiceTransport } from '../src/audio/voiceTransport.js';
 import { YtDlpService } from '../src/audio/ytdlp.js';
+import { TrackSource, dispose as disposeLiveKit, type TrackPublishOptions } from '@livekit/rtc-node';
 import { AppDatabase } from '../src/db/repositories.js';
 import type { Track } from '../src/types/music.js';
 
@@ -237,4 +238,91 @@ test('FluxerVoiceTransport cleans up on UDP VoiceConnection playOpus and disconn
   transport.destroy(true);
   assert.deepEqual(leftChannels, ['vc-udp']);
   assert.equal(transport.isDestroyed(), true);
+});
+
+test('FluxerVoiceTransport publishes LiveKit audio track with dtx=false, red=false, and configured bitrate', async (t) => {
+  t.after(async () => {
+    await disposeLiveKit();
+  });
+  let capturedOptions: TrackPublishOptions | undefined;
+  let unpublishedSid: string | null = null;
+
+  const fakeRoom = {
+    isConnected: true,
+    localParticipant: {
+      async publishTrack(_track: unknown, options?: TrackPublishOptions) {
+        capturedOptions = options;
+        return { sid: 'TR_TEST_AUDIO', info: { audioFeatures: [0, 1] } };
+      },
+      async unpublishTrack(trackSid: string) {
+        unpublishedSid = trackSid;
+      },
+    },
+  };
+
+  const fakeLiveKitConn = Object.assign(new EventEmitter(), {
+    room: fakeRoom,
+    isConnected: () => true,
+    stop() {
+      // noop
+    },
+    destroy() {
+      // noop
+    },
+  });
+
+  const fakeVoiceManager = Object.assign(new EventEmitter(), {
+    async join() {
+      return fakeLiveKitConn as unknown as never;
+    },
+    leaveChannel() {
+      // noop
+    },
+  });
+
+  const transport = new FluxerVoiceTransport({
+    guildId: 'fluxer:3003',
+    channelId: 'vc-lk',
+    channelName: 'LiveKit HiFi',
+    voiceManager: fakeVoiceManager as unknown as never,
+    channel: { id: 'vc-lk', name: 'LiveKit HiFi' } as unknown as never,
+    audioBitrateKbps: 320,
+  });
+
+  await transport.waitUntilReady(2000);
+  transport.activate();
+
+  const mixer = new PcmMixerStream();
+  const playing = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for LiveKit publish')), 4000);
+    transport.once('playing', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    transport.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  const { stdout, cleanup } = openTestAudio(5);
+  mixer.setPrimaryDeck({
+    stream: stdout,
+    durationSec: 10,
+    seekOffsetSec: 0,
+    cleanup,
+  });
+
+  transport.attachMixer(mixer);
+  await playing;
+
+  assert.ok(capturedOptions);
+  assert.equal(capturedOptions.source, TrackSource.SOURCE_MICROPHONE);
+  assert.equal(capturedOptions.dtx, false);
+  assert.equal(capturedOptions.red, false);
+  assert.equal(capturedOptions.audioEncoding?.maxBitrate, 320_000n);
+
+  transport.destroy(false);
+  mixer.destroy();
+  assert.equal(unpublishedSid, 'TR_TEST_AUDIO');
 });

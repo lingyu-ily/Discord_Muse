@@ -22,6 +22,8 @@ const envSchema = z.object({
   FLUXER_TOKEN: z.string().default(''),
   FLUXER_INSTANCE_URL: z.string().default(''),
   FLUXER_PREFIX: z.string().default('!'),
+  FLUXER_AUDIO_BITRATE: z.coerce.number().int().min(48).max(510).default(256),
+  FLUXER_STEREO_PROXY: z.string().optional(),
   WEB_HOST: z.string().default('0.0.0.0'),
   WEB_PORT: z.coerce.number().int().min(1).max(65535).optional(),
   SERVER_PORT: z.coerce.number().int().min(1).max(65535).optional(),
@@ -50,6 +52,8 @@ export interface AppConfig {
   fluxerToken: string;
   fluxerInstanceUrl: string;
   fluxerPrefix: string;
+  fluxerAudioBitrateKbps: number;
+  fluxerStereoProxy: boolean;
   webHost: string;
   webPort: number;
   webAdminPassword: string;
@@ -107,6 +111,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     parsed.SPOTIFY_BITRATE === 96 || parsed.SPOTIFY_BITRATE === 160 ? parsed.SPOTIFY_BITRATE : 320;
   const spotifyEnabled = parseEnvBoolean(parsed.SPOTIFY_ENABLED, true);
   const defaultSpotifyCacheEnabled = parseEnvBoolean(parsed.SPOTIFY_CACHE_ENABLED, true);
+  const fluxerStereoProxy = parseEnvBoolean(parsed.FLUXER_STEREO_PROXY, true);
 
   const webPort = parsed.WEB_PORT ?? parsed.SERVER_PORT ?? 3000;
   const webSessionSecret = getOrCreateSecret(
@@ -125,6 +130,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     fluxerToken: parsed.FLUXER_TOKEN.trim(),
     fluxerInstanceUrl: parsed.FLUXER_INSTANCE_URL.trim().replace(/\/+$/, ''),
     fluxerPrefix: parsed.FLUXER_PREFIX.trim() || '!',
+    fluxerAudioBitrateKbps: parsed.FLUXER_AUDIO_BITRATE,
+    fluxerStereoProxy,
     webHost: parsed.WEB_HOST,
     webPort,
     webAdminPassword: parsed.WEB_ADMIN_PASSWORD,

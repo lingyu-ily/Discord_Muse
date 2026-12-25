@@ -15,6 +15,7 @@ import { getVoiceManager, type VoiceManager } from '@fluxerjs/voice';
 import type { BinaryManager } from '../audio/binaryManager.js';
 import type { CacheManager } from '../audio/cacheManager.js';
 import { FluxerVoiceTransport } from '../audio/fluxerVoiceTransport.js';
+import { installLiveKitStereoSignalingProxy } from '../audio/livekitStereoProxy.js';
 import type { PlayerManager } from '../audio/playerManager.js';
 import { validateQueryForMode, type YtDlpService } from '../audio/ytdlp.js';
 import type { AppConfig } from '../config.js';
@@ -241,6 +242,10 @@ export class FluxerBot {
     if (!this.isEnabled()) {
       console.log('[Fluxer] 未設定 FLUXER_TOKEN，略過 Fluxer 機器人啟動。');
       return;
+    }
+
+    if (this.config.fluxerStereoProxy) {
+      installLiveKitStereoSignalingProxy();
     }
 
     const client = await this.createClient();
@@ -496,6 +501,7 @@ export class FluxerBot {
           channel: channel as VoiceChannel,
           isStageChannel: isStage,
           binaries: this.binaries,
+          audioBitrateKbps: this.config.fluxerAudioBitrateKbps,
         }),
     });
 
