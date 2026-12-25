@@ -21,8 +21,12 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
 
+  const encodedGuildId = encodeURIComponent(guild.id);
+  const isFluxer = guild.platform === 'fluxer';
+  const platformName = isFluxer ? 'Fluxer' : 'Discord';
+
   useEffect(() => {
-    void apiRequest<GuildSettings>(`/api/guilds/${guild.id}/settings`)
+    void apiRequest<GuildSettings>(`/api/guilds/${encodedGuildId}/settings`)
       .then(setSettings)
       .catch((err) => onNotify((err as Error).message, 'error'));
   }, [guild.id]);
@@ -45,7 +49,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
   const handleSave = async () => {
     setSaving(true);
     try {
-      const updated = await apiRequest<GuildSettings>(`/api/guilds/${guild.id}/settings`, {
+      const updated = await apiRequest<GuildSettings>(`/api/guilds/${encodedGuildId}/settings`, {
         method: 'PUT',
         body: JSON.stringify({
           controlChannelId: settings.controlChannelId,
@@ -98,7 +102,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
     setDeploying(true);
     try {
       const res = await apiRequest<{ settings: GuildSettings }>(
-        `/api/guilds/${guild.id}/control-panel/deploy`,
+        `/api/guilds/${encodedGuildId}/control-panel/deploy`,
         {
           method: 'POST',
           body: JSON.stringify({ channelId: settings.controlChannelId }),
@@ -186,6 +190,11 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
           <Tv className="h-5 w-5" />
           播放狀態控制頻道
         </div>
+        {isFluxer && (
+          <p className="text-xs text-cyan-300/90 bg-cyan-500/10 border border-cyan-500/25 rounded-xl px-3.5 py-2">
+            Fluxer 控制頻道採用常駐 Embed 面板搭配表情符號反應按鈕（⏯️⏮️⏭️⏹️🔁🔀🔉🔊👋）與頻道直接貼連結點歌。
+          </p>
+        )}
 
         <div className="grid md:grid-cols-2 gap-4">
           <div className="md:col-span-2">
@@ -252,13 +261,15 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
 
         <div className="grid md:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs text-slate-400 mb-1.5">Discord 操作回覆模式</label>
+            <label className="block text-xs text-slate-400 mb-1.5">{platformName} 操作回覆模式</label>
             <select
               value={settings.actionReplyMode}
               onChange={(e) => update('actionReplyMode', e.target.value as ActionReplyMode)}
               className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
             >
-              <option value="ephemeral">僅操作者可見 (Ephemeral)</option>
+              <option value="ephemeral">
+                {isFluxer ? '自動刪除回覆（Fluxer 無 Ephemeral，自動回退 N 秒刪除）' : '僅操作者可見 (Ephemeral)'}
+              </option>
               <option value="channel">公開回覆於觸發頻道</option>
               <option value="channel_autodelete">公開回覆並於 N 秒後自動刪除</option>
               <option value="silent">靜默（僅更新面板與紀錄）</option>
@@ -323,7 +334,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
 
           <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3">
             <div>
-              <div className="text-sm font-medium text-white">啟用 Discord 操作紀錄頻道</div>
+              <div className="text-sm font-medium text-white">啟用 {platformName} 操作紀錄頻道</div>
               <div className="text-xs text-slate-400">將點歌、跳過、移除、網頁操作等紀錄發送到紀錄頻道</div>
             </div>
             <input
@@ -337,7 +348,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
 
         <div className="flex flex-wrap items-center gap-4 pt-1">
           <span className="text-xs text-slate-400">記錄來源：</span>
-          {(['discord', 'web', 'system'] as ActionSource[]).map((src) => (
+          {(['discord', 'fluxer', 'web', 'system'] as ActionSource[]).map((src) => (
             <label key={src} className="inline-flex items-center gap-2 text-sm text-slate-200 cursor-pointer">
               <input
                 type="checkbox"
@@ -345,7 +356,13 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
                 onChange={() => toggleLogSource(src)}
                 className="accent-indigo-500"
               />
-              {src === 'discord' ? 'Discord 互動' : src === 'web' ? '網頁後台' : '系統事件'}
+              {src === 'discord'
+                ? 'Discord 互動'
+                : src === 'fluxer'
+                  ? 'Fluxer 互動'
+                  : src === 'web'
+                    ? '網頁後台'
+                    : '系統事件'}
             </label>
           ))}
         </div>
@@ -644,6 +661,11 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
             <Radio className="h-5 w-5" />
             語音頻道狀態列 (RPC)
           </div>
+          {isFluxer && (
+            <p className="text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2">
+              Fluxer 平台目前不支援語音頻道狀態列，此設定僅適用於 Discord 伺服器。
+            </p>
+          )}
           <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3 cursor-pointer">
             <div>
               <div className="text-sm font-medium text-white">在語音頻道下方顯示播放中曲目</div>
@@ -674,10 +696,12 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({ guild, onN
       <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
         <div className="flex items-center gap-2 text-indigo-400 font-semibold">
           <KeyRound className="h-5 w-5" />
-          Discord 限時網頁存取設定
+          {platformName} 限時網頁存取設定
         </div>
         <p className="text-xs text-slate-400">
-          擁有指定身分組（或管理伺服器權限）的成員，可在 Discord 播放控制面板點擊「⚙️ 設定」產生僅限本伺服器的免密限時登入連結。請同時確認已於「全域 / RPC / 緩存」或環境變數設定 `WEB_PUBLIC_URL`。
+          {isFluxer
+            ? '擁有指定身分組（或管理伺服器權限）的成員，可在 Fluxer 輸入 `!web` 指令，由機器人透過私訊傳送僅限本伺服器的免密限時登入連結。請同時確認已於「全域 / RPC / 緩存」或環境變數設定 `WEB_PUBLIC_URL`。'
+            : '擁有指定身分組（或管理伺服器權限）的成員，可在 Discord 播放控制面板點擊「⚙️ 設定」產生僅限本伺服器的免密限時登入連結。請同時確認已於「全域 / RPC / 緩存」或環境變數設定 `WEB_PUBLIC_URL`。'}
         </p>
 
         <div className="grid md:grid-cols-2 gap-4">

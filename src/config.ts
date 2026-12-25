@@ -19,6 +19,9 @@ const envSchema = z.object({
   DISCORD_TOKEN: z.string().default(''),
   DISCORD_CLIENT_ID: z.string().default(''),
   DISCORD_DEV_GUILD_ID: z.string().default(''),
+  FLUXER_TOKEN: z.string().default(''),
+  FLUXER_INSTANCE_URL: z.string().default(''),
+  FLUXER_PREFIX: z.string().default('!'),
   WEB_HOST: z.string().default('0.0.0.0'),
   WEB_PORT: z.coerce.number().int().min(1).max(65535).optional(),
   SERVER_PORT: z.coerce.number().int().min(1).max(65535).optional(),
@@ -44,6 +47,9 @@ export interface AppConfig {
   discordToken: string;
   discordClientId: string;
   discordDevGuildId: string;
+  fluxerToken: string;
+  fluxerInstanceUrl: string;
+  fluxerPrefix: string;
   webHost: string;
   webPort: number;
   webAdminPassword: string;
@@ -116,6 +122,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     discordToken: parsed.DISCORD_TOKEN.trim(),
     discordClientId: parsed.DISCORD_CLIENT_ID.trim(),
     discordDevGuildId: parsed.DISCORD_DEV_GUILD_ID.trim(),
+    fluxerToken: parsed.FLUXER_TOKEN.trim(),
+    fluxerInstanceUrl: parsed.FLUXER_INSTANCE_URL.trim().replace(/\/+$/, ''),
+    fluxerPrefix: parsed.FLUXER_PREFIX.trim() || '!',
     webHost: parsed.WEB_HOST,
     webPort,
     webAdminPassword: parsed.WEB_ADMIN_PASSWORD,

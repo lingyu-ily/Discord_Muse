@@ -26,10 +26,20 @@ export interface SpotifyCacheStats {
   pendingDownloads: number;
   entries: CacheStats['entries'];
 }
+export type PlatformId = 'discord' | 'fluxer';
 export type CacheState = 'idle' | 'queued' | 'downloading' | 'cached' | 'failed';
 export type ActionReplyMode = 'ephemeral' | 'channel' | 'channel_autodelete' | 'silent';
-export type ActionSource = 'discord' | 'web' | 'system';
+export type ActionSource = 'discord' | 'fluxer' | 'web' | 'system';
 export type RpcActivityType = 'Listening' | 'Playing' | 'Watching' | 'Custom';
+
+export interface PlatformStatusInfo {
+  platform: PlatformId;
+  enabled: boolean;
+  ready: boolean;
+  tag: string | null;
+  avatarUrl: string | null;
+  guildCount: number;
+}
 
 export interface Track {
   id: string;
@@ -97,6 +107,8 @@ export interface PlaylistInspection {
 
 export interface GuildSummary {
   id: string;
+  platform?: PlatformId;
+  rawGuildId?: string;
   name: string;
   iconUrl: string | null;
   memberCount: number;

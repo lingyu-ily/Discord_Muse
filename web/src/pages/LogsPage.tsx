@@ -11,6 +11,7 @@ interface LogsPageProps {
 
 const SOURCE_STYLE: Record<ActionSource, { label: string; cls: string }> = {
   discord: { label: 'Discord', cls: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30' },
+  fluxer: { label: 'Fluxer', cls: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30' },
   web: { label: '網頁後台', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' },
   system: { label: '系統', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/30' },
 };
@@ -26,7 +27,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ guild, liveLogs, onNotify })
     try {
       const qs = new URLSearchParams({ limit: '100', source, search });
       const res = await apiRequest<{ logs: ActionLogEntry[] }>(
-        `/api/guilds/${guild.id}/logs?${qs.toString()}`,
+        `/api/guilds/${encodeURIComponent(guild.id)}/logs?${qs.toString()}`,
       );
       setLogs(res.logs);
     } catch (err) {
@@ -87,6 +88,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ guild, liveLogs, onNotify })
           >
             <option value="all">所有來源</option>
             <option value="discord">Discord</option>
+            <option value="fluxer">Fluxer</option>
             <option value="web">網頁後台</option>
             <option value="system">系統事件</option>
           </select>

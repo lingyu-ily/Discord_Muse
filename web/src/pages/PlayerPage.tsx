@@ -90,7 +90,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
   const sendControl = async (action: string, value?: unknown) => {
     try {
       const res = await apiRequest<{ state: GuildPlayerSnapshot }>(
-        `/api/guilds/${guild.id}/player/control`,
+        `/api/guilds/${encodeURIComponent(guild.id)}/player/control`,
         {
           method: 'POST',
           body: JSON.stringify({ action, value }),
@@ -105,7 +105,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
   const handleToggleNormalization = async () => {
     if (!state) return;
     try {
-      await apiRequest(`/api/guilds/${guild.id}/settings`, {
+      await apiRequest(`/api/guilds/${encodeURIComponent(guild.id)}/settings`, {
         method: 'PUT',
         body: JSON.stringify({ normalizeVolume: !state.normalizeVolume }),
       });
@@ -124,7 +124,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
     if (!state) return;
     try {
       const nextEnabled = !state.trackFadeEnabled;
-      await apiRequest(`/api/guilds/${guild.id}/settings`, {
+      await apiRequest(`/api/guilds/${encodeURIComponent(guild.id)}/settings`, {
         method: 'PUT',
         body: JSON.stringify({ trackFadeEnabled: nextEnabled }),
       });
@@ -147,7 +147,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
     }
     try {
       const res = await apiRequest<{ state: GuildPlayerSnapshot }>(
-        `/api/guilds/${guild.id}/voice/join`,
+        `/api/guilds/${encodeURIComponent(guild.id)}/voice/join`,
         {
           method: 'POST',
           body: JSON.stringify({ channelId: selectedVoiceId }),
@@ -163,7 +163,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
   const handleLeaveVoice = async () => {
     try {
       const res = await apiRequest<{ state: GuildPlayerSnapshot }>(
-        `/api/guilds/${guild.id}/voice/leave`,
+        `/api/guilds/${encodeURIComponent(guild.id)}/voice/leave`,
         { method: 'POST' },
       );
       onStateChange(res.state);
@@ -177,7 +177,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
     items: Array<Pick<Track, 'trackKey' | 'title' | 'author' | 'url' | 'durationSec' | 'thumbnail'> & { source?: string }>,
   ) => {
     const res = await apiRequest<{ addedCount: number; state: GuildPlayerSnapshot }>(
-      `/api/guilds/${guild.id}/player/enqueue`,
+      `/api/guilds/${encodeURIComponent(guild.id)}/player/enqueue`,
       {
         method: 'POST',
         body: JSON.stringify({
@@ -203,7 +203,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
         | { type: 'playlist'; playlist: PlaylistInspection }
         | { type: 'search'; results: PlaylistEntry[]; source?: 'youtube' | 'spotify' }
         | { type: 'track'; track: Track }
-      >(`/api/guilds/${guild.id}/player/resolve`, {
+      >(`/api/guilds/${encodeURIComponent(guild.id)}/player/resolve`, {
         method: 'POST',
         body: JSON.stringify({ query, mode, searchSource: searchSourcePref }),
       });
@@ -244,7 +244,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
     if (ids.length === 0) return;
     try {
       const res = await apiRequest<{ removedCount: number; state: GuildPlayerSnapshot }>(
-        `/api/guilds/${guild.id}/queue/remove`,
+        `/api/guilds/${encodeURIComponent(guild.id)}/queue/remove`,
         {
           method: 'POST',
           body: JSON.stringify({ ids }),
@@ -261,7 +261,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
   const handleRemoveSingle = async (id: string) => {
     try {
       const res = await apiRequest<{ state: GuildPlayerSnapshot }>(
-        `/api/guilds/${guild.id}/queue/remove`,
+        `/api/guilds/${encodeURIComponent(guild.id)}/queue/remove`,
         {
           method: 'POST',
           body: JSON.stringify({ ids: [id] }),
@@ -281,7 +281,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
   const handleMove = async (from: number, to: number) => {
     try {
       const res = await apiRequest<{ state: GuildPlayerSnapshot }>(
-        `/api/guilds/${guild.id}/queue/move`,
+        `/api/guilds/${encodeURIComponent(guild.id)}/queue/move`,
         {
           method: 'POST',
           body: JSON.stringify({ from, to }),

@@ -25,8 +25,15 @@ export type ReplyableInteraction =
   | ModalSubmitInteraction
   | StringSelectMenuInteraction;
 
+export type ChannelLogSender = (
+  guildId: string,
+  channelId: string,
+  entry: ActionLogEntry,
+) => Promise<void>;
+
 export class ActionLogService extends EventEmitter {
   private discordClient: Client | null = null;
+  private channelLogSender: ChannelLogSender | null = null;
 
   constructor(private readonly db: AppDatabase) {
     super();
@@ -34,6 +41,10 @@ export class ActionLogService extends EventEmitter {
 
   attachDiscordClient(client: Client): void {
     this.discordClient = client;
+  }
+
+  setChannelLogSender(sender: ChannelLogSender | null): void {
+    this.channelLogSender = sender;
   }
 
   async log(input: {
@@ -51,15 +62,19 @@ export class ActionLogService extends EventEmitter {
 
     this.emit('log', entry);
 
-    // Optionally mirror log to configured Discord log channel
+    // Optionally mirror log to configured Discord / Fluxer log channel
     const settings = this.db.getGuildSettings(input.guildId);
-    if (
-      this.discordClient &&
-      settings.logEnabled &&
-      settings.logChannelId &&
-      settings.logSources.includes(input.source)
-    ) {
-      void this.sendToDiscordLogChannel(settings.logChannelId, entry);
+    if (settings.logEnabled && settings.logChannelId && settings.logSources.includes(input.source)) {
+      if (this.channelLogSender) {
+        void this.channelLogSender(input.guildId, settings.logChannelId, entry).catch((err) => {
+          console.warn(
+            `[ActionLogService] 無法傳送紀錄至頻道 ${settings.logChannelId}:`,
+            (err as Error).message,
+          );
+        });
+      } else if (this.discordClient) {
+        void this.sendToDiscordLogChannel(settings.logChannelId, entry);
+      }
     }
 
     return entry;

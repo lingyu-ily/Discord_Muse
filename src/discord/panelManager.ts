@@ -8,6 +8,7 @@ import {
 } from 'discord.js';
 import type { PlayerManager } from '../audio/playerManager.js';
 import type { AppDatabase } from '../db/repositories.js';
+import { isFluxerGuildId } from '../platform/guildKey.js';
 import type { GuildPlayerSnapshot, GuildSettings } from '../types/music.js';
 import { renderPlayerPanel } from './panelRenderer.js';
 
@@ -245,7 +246,7 @@ export class ControlPanelManager {
   }
 
   private handleStateUpdate(snap: GuildPlayerSnapshot): void {
-    if (!this.client) return;
+    if (!this.client || isFluxerGuildId(snap.guildId)) return;
     const settings = this.db.getGuildSettings(snap.guildId);
     if (!settings.controlChannelId) return;
 
@@ -262,7 +263,7 @@ export class ControlPanelManager {
   }
 
   private handleTick(snap: GuildPlayerSnapshot): void {
-    if (!this.client) return;
+    if (!this.client || isFluxerGuildId(snap.guildId)) return;
     if (snap.status !== 'playing' || !snap.currentTrack) return;
 
     const settings = this.db.getGuildSettings(snap.guildId);
@@ -288,7 +289,7 @@ export class ControlPanelManager {
   }
 
   scheduleRefresh(guildId: string, delayMs = 300): void {
-    if (!this.client) return;
+    if (!this.client || isFluxerGuildId(guildId)) return;
     const state = this.getOrCreateState(guildId);
     state.lastScheduledStructuralSig = null;
     this.scheduleRefreshInternal(guildId, delayMs, true, true);

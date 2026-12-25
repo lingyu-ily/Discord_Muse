@@ -20,6 +20,9 @@
   },
   "dependencies": {
     "@discordjs/voice": "^0.19.0",
+    "@fluxerjs/core": "^3.5.0",
+    "@fluxerjs/voice": "^3.5.0",
+    "@livekit/rtc-node": "^0.13.24",
     "@snazzah/davey": "^0.1.9",
     "@sonn-audio/node-librespot": "^0.5.2",
     "cookie-parser": "^1.4.7",

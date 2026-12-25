@@ -34,9 +34,11 @@ export interface SpotifyCacheStats {
 
 export type CacheState = 'idle' | 'queued' | 'downloading' | 'cached' | 'failed';
 
+export type PlatformId = 'discord' | 'fluxer';
+
 export type ActionReplyMode = 'ephemeral' | 'channel' | 'channel_autodelete' | 'silent';
 
-export type ActionSource = 'discord' | 'web' | 'system';
+export type ActionSource = 'discord' | 'fluxer' | 'web' | 'system';
 
 export type RpcActivityType = 'Listening' | 'Playing' | 'Watching' | 'Custom';
 

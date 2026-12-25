@@ -1,6 +1,7 @@
 import { ActivityType, RESTEvents, type Client, type PresenceData, type RateLimitData } from 'discord.js';
 import type { PlayerManager } from '../audio/playerManager.js';
 import type { AppDatabase } from '../db/repositories.js';
+import { isFluxerGuildId } from '../platform/guildKey.js';
 import type { GuildPlayerSnapshot, GuildSettings, RpcActivityType } from '../types/music.js';
 import { interpolateTemplate, truncate } from '../utils/format.js';
 
@@ -93,11 +94,13 @@ export class PresenceManager {
     this.options = { ...DEFAULT_OPTIONS, ...options };
 
     this.players.on('stateUpdate', (snap: GuildPlayerSnapshot) => {
+      if (isFluxerGuildId(snap.guildId)) return;
       this.refreshBotPresence();
       this.scheduleVoiceChannelStatus(snap);
     });
 
-    this.players.on('voiceChannelLeft', ({ channelId }: { guildId: string; channelId: string }) => {
+    this.players.on('voiceChannelLeft', ({ guildId, channelId }: { guildId: string; channelId: string }) => {
+      if (isFluxerGuildId(guildId)) return;
       void this.clearVoiceChannelStatus(channelId);
     });
   }
@@ -137,6 +140,7 @@ export class PresenceManager {
     }
     this.refreshBotPresence(true);
     for (const snap of this.players.listSnapshots()) {
+      if (isFluxerGuildId(snap.guildId)) continue;
       this.scheduleVoiceChannelStatus(snap);
     }
   }
@@ -176,7 +180,12 @@ export class PresenceManager {
 
     const activeSnapshots = this.players
       .listSnapshots()
-      .filter((s) => s.currentTrack && (s.status === 'playing' || s.status === 'buffering'));
+      .filter(
+        (s) =>
+          !isFluxerGuildId(s.guildId) &&
+          s.currentTrack &&
+          (s.status === 'playing' || s.status === 'buffering'),
+      );
 
     let text: string;
     let actType = ACTIVITY_TYPE_MAP[global.rpcActivityType] ?? ActivityType.Listening;

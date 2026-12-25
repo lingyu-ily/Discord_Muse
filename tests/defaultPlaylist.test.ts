@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +10,8 @@ import { BinaryManager } from '../src/audio/binaryManager.js';
 import { CacheManager } from '../src/audio/cacheManager.js';
 import { DefaultPlaylistSelector } from '../src/audio/defaultPlaylist.js';
 import { GuildPlayer } from '../src/audio/guildPlayer.js';
-import { PCM_FRAME_BYTES } from '../src/audio/pcmMixer.js';
+import { PCM_FRAME_BYTES, type PcmMixerStream } from '../src/audio/pcmMixer.js';
+import type { VoiceTransport } from '../src/audio/voiceTransport.js';
 import { YtDlpService } from '../src/audio/ytdlp.js';
 import { AppDatabase } from '../src/db/repositories.js';
 import type { DefaultPlaylistTrack, Track } from '../src/types/music.js';
@@ -67,15 +69,29 @@ function makeFakeSelectorTracks(count: number): DefaultPlaylistTrack[] {
 
 function attachMockVoiceConnection(player: GuildPlayer, humanCount: number): void {
   const anyPlayer = player as unknown as {
-    connection: { state: { status: string }; destroy: () => void };
+    transport: VoiceTransport;
+    bindTransportEvents: (t: VoiceTransport) => void;
     voiceChannelId: string;
     voiceChannelName: string;
     emptyController: { setConnected: (connected: boolean, count: number) => void };
   };
-  anyPlayer.connection = {
-    state: { status: 'ready' },
-    destroy: () => undefined,
-  };
+  let destroyed = false;
+  const mockTransport = Object.assign(new EventEmitter(), {
+    channelId: 'vc-1',
+    channelName: 'Music',
+    waitUntilReady: async () => undefined,
+    activate: () => undefined,
+    attachMixer: () => undefined,
+    stopAudio: () => undefined,
+    pauseAudio: () => undefined,
+    unpauseAudio: () => undefined,
+    destroy: () => {
+      destroyed = true;
+    },
+    isDestroyed: () => destroyed,
+  }) as VoiceTransport;
+  anyPlayer.transport = mockTransport;
+  anyPlayer.bindTransportEvents(mockTransport);
   anyPlayer.voiceChannelId = 'vc-1';
   anyPlayer.voiceChannelName = 'Music';
   anyPlayer.emptyController.setConnected(true, humanCount);
@@ -398,28 +414,75 @@ test('GuildPlayer plays default playlist when idle, honors interrupt/stop settin
 
 function createStreamingMockConnection(player: GuildPlayer, humanCount: number): () => void {
   const anyPlayer = player as unknown as {
-    audioPlayer: {
-      subscribe: (conn: unknown) => { unsubscribe: () => void };
-    };
-    connection: unknown;
+    transport: VoiceTransport;
+    bindTransportEvents: (t: VoiceTransport) => void;
     voiceChannelId: string;
     voiceChannelName: string;
     emptyController: { setConnected: (connected: boolean, count: number) => void };
   };
-  const mockConn = {
-    state: { status: 'ready' },
-    destroy: () => undefined,
-    setSpeaking: () => undefined,
-    prepareAudioPacket: () => undefined,
-    dispatchAudio: () => undefined,
-    onSubscriptionRemoved: () => undefined,
+
+  let destroyed = false;
+  let paused = false;
+  let activeMixer: PcmMixerStream | null = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const stopTimer = () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    activeMixer = null;
   };
-  anyPlayer.connection = mockConn;
+
+  const mockTransport = Object.assign(new EventEmitter(), {
+    channelId: 'vc-stream-1',
+    channelName: 'Music',
+    waitUntilReady: async () => undefined,
+    activate: () => undefined,
+    attachMixer(mixer: PcmMixerStream) {
+      stopTimer();
+      activeMixer = mixer;
+      paused = false;
+      let emittedPlaying = false;
+      timer = setInterval(() => {
+        if (destroyed || paused || !activeMixer) return;
+        const chunk = activeMixer.read(PCM_FRAME_BYTES) as Buffer | null;
+        if (chunk && chunk.length > 0) {
+          if (!emittedPlaying) {
+            emittedPlaying = true;
+            mockTransport.emit('playing');
+          }
+        } else if (activeMixer.readableEnded || activeMixer.destroyed) {
+          stopTimer();
+          mockTransport.emit('idle');
+        }
+      }, 20);
+      timer.unref?.();
+    },
+    stopAudio() {
+      stopTimer();
+    },
+    pauseAudio() {
+      paused = true;
+      mockTransport.emit('paused');
+    },
+    unpauseAudio() {
+      paused = false;
+      mockTransport.emit('playing');
+    },
+    destroy() {
+      destroyed = true;
+      stopTimer();
+    },
+    isDestroyed: () => destroyed,
+  }) as VoiceTransport;
+
+  anyPlayer.transport = mockTransport;
+  anyPlayer.bindTransportEvents(mockTransport);
   anyPlayer.voiceChannelId = 'vc-stream-1';
   anyPlayer.voiceChannelName = 'Music';
-  const sub = anyPlayer.audioPlayer.subscribe(mockConn);
   anyPlayer.emptyController.setConnected(true, humanCount);
-  return () => sub.unsubscribe();
+  return () => stopTimer();
 }
 
 function createFakePcmStream(totalFrames: number, sampleValue = 8000): PassThrough {

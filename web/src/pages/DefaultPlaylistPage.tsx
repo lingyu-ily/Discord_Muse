@@ -62,7 +62,7 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
   const editing = playlists.find((item) => item.id === editingId);
   const activeId = playerState?.activeDefaultPlaylistId;
   const isActive = !!editingId && editingId === activeId;
-  const baseUrl = `/api/guilds/${guild.id}/default-playlist`;
+  const baseUrl = `/api/guilds/${encodeURIComponent(guild.id)}/default-playlist`;
   const playlistUrl = (action: string) => {
     if (!editingId) throw new Error('請先選擇要編輯的歌單。');
     return `${baseUrl}/${action}?playlistId=${encodeURIComponent(editingId)}`;
@@ -183,7 +183,7 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
         defaultPlaylistEnabled: boolean;
         defaultPlaylistMode: DefaultPlaylistMode;
         defaultPlaylistInterruptOnRequest: boolean;
-      }>(`/api/guilds/${guild.id}/settings`, {
+      }>(`/api/guilds/${encodeURIComponent(guild.id)}/settings`, {
         method: 'PUT',
         body: JSON.stringify(patch),
       });
@@ -248,7 +248,7 @@ export const DefaultPlaylistPage: React.FC<DefaultPlaylistPageProps> = ({
         | { type: 'playlist'; playlist: PlaylistInspection }
         | { type: 'search'; results: PlaylistEntry[]; source?: 'youtube' | 'spotify' }
         | { type: 'track'; track: Track }
-      >(`/api/guilds/${guild.id}/player/resolve`, {
+      >(`/api/guilds/${encodeURIComponent(guild.id)}/player/resolve`, {
         method: 'POST',
         body: JSON.stringify({ query, mode: resolveMode }),
       });

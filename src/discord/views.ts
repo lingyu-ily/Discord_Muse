@@ -30,6 +30,7 @@ import {
 
 export const ACTION_SOURCE_BADGES: Record<ActionSource, { label: string; color: number }> = {
   discord: { label: 'Discord', color: V2_COLORS.discord },
+  fluxer: { label: 'Fluxer', color: 0x06b6d4 },
   web: { label: '網頁後台', color: V2_COLORS.success },
   system: { label: '系統', color: V2_COLORS.warning },
 };

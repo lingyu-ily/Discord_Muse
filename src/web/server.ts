@@ -16,6 +16,8 @@ import type { AppDatabase } from '../db/repositories.js';
 import type { DiscordBot } from '../discord/bot.js';
 import type { ControlPanelManager } from '../discord/panelManager.js';
 import type { PresenceManager } from '../discord/presenceManager.js';
+import type { BotRegistry, PlatformStatusInfo } from '../platform/botRegistry.js';
+import { getPlatformDisplayName, parseInternalGuildId } from '../platform/guildKey.js';
 import type { ActionLogService } from '../services/actionLogService.js';
 import type { ActionLogEntry, ActionSource, DefaultPlaylistSummary, GuildPlayerSnapshot, LoopMode, Track } from '../types/music.js';
 import { formatBytes, formatDuration, truncate } from '../utils/format.js';
@@ -47,6 +49,7 @@ export interface WebServerDeps {
   bot: Pick<DiscordBot, 'isReady' | 'listGuildSummaries' | 'joinVoiceChannelById'> & {
     client?: { user?: { tag: string; displayAvatarURL?: () => string } | null };
   };
+  botRegistry?: BotRegistry | null;
   spotifyEngine?: SpotifyAudioEngine | null;
   staticDir?: string;
 }
@@ -61,7 +64,7 @@ const guildSettingsPatchSchema = z.object({
   ephemeralDeleteSec: z.number().int().min(2).max(300).optional(),
   logChannelId: z.string().nullable().optional(),
   logEnabled: z.boolean().optional(),
-  logSources: z.array(z.enum(['discord', 'web', 'system'])).optional(),
+  logSources: z.array(z.enum(['discord', 'fluxer', 'web', 'system'])).optional(),
   emptyChannelTimeoutSec: z.number().int().min(0).max(86400).optional(),
   autoResumeOnRejoin: z.boolean().optional(),
   voiceStatusEnabled: z.boolean().optional(),
@@ -126,8 +129,61 @@ export function createWebServer(deps: WebServerDeps) {
     panelManager,
     presenceManager,
     bot,
+    botRegistry = null,
     spotifyEngine = null,
   } = deps;
+
+  const getPlatformStatuses = (): PlatformStatusInfo[] => {
+    if (botRegistry) {
+      return botRegistry.getPlatformStatuses();
+    }
+    const user = bot.client?.user;
+    return [
+      {
+        platform: 'discord',
+        enabled: true,
+        ready: bot.isReady(),
+        tag: user?.tag ?? null,
+        avatarUrl: user?.displayAvatarURL?.() ?? null,
+        guildCount: bot.isReady() ? bot.listGuildSummaries().length : 0,
+      },
+    ];
+  };
+
+  const listAllGuilds = () => {
+    if (botRegistry) return botRegistry.listGuildSummaries();
+    return bot.listGuildSummaries().map((g) => ({
+      ...g,
+      platform: 'discord' as const,
+      rawGuildId: g.id,
+    }));
+  };
+
+  const joinGuildVoice = (guildId: string, channelId: string) =>
+    botRegistry
+      ? botRegistry.joinVoiceChannelById(guildId, channelId)
+      : bot.joinVoiceChannelById(guildId, channelId);
+
+  const deployGuildControlPanel = (guildId: string, channelId: string) =>
+    botRegistry
+      ? botRegistry.deployControlPanel(guildId, channelId)
+      : panelManager.deployControlPanel(guildId, channelId);
+
+  const scheduleGuildPanelRefresh = (guildId: string, delayMs = 200) => {
+    if (botRegistry) {
+      botRegistry.scheduleControlPanelRefresh(guildId, delayMs);
+    } else {
+      panelManager.scheduleRefresh(guildId, delayMs);
+    }
+  };
+
+  const refreshAllPresences = () => {
+    if (botRegistry) {
+      botRegistry.refreshAllPresences();
+    } else {
+      presenceManager.refreshAll();
+    }
+  };
 
   const authConfig: AuthConfig = {
     adminPassword: config.webAdminPassword,
@@ -226,9 +282,12 @@ export function createWebServer(deps: WebServerDeps) {
   // ==================== Public Auth & Health Endpoints ====================
 
   app.get('/api/health', (_req, res) => {
+    const platforms = getPlatformStatuses();
     res.json({
       ok: true,
-      discordReady: bot.isReady(),
+      discordReady: botRegistry ? botRegistry.isPlatformReady('discord') : bot.isReady(),
+      fluxerReady: botRegistry ? botRegistry.isPlatformReady('fluxer') : false,
+      platforms,
       uptimeSec: Math.floor(process.uptime()),
     });
   });
@@ -282,6 +341,7 @@ export function createWebServer(deps: WebServerDeps) {
       path: '/',
     });
 
+    const { platform } = parseInternalGuildId(verified.guildId);
     await actionLogs
       .log({
         guildId: verified.guildId,
@@ -289,7 +349,7 @@ export function createWebServer(deps: WebServerDeps) {
         actorName: verified.username,
         source: 'web',
         action: '限時連結登入網頁後台',
-        details: `透過 Discord 限時連結登入（剩餘約 ${Math.max(1, Math.ceil(remainingMs / 60_000))} 分鐘）`,
+        details: `透過 ${getPlatformDisplayName(platform)} 限時連結登入（剩餘約 ${Math.max(1, Math.ceil(remainingMs / 60_000))} 分鐘）`,
       })
       .catch(() => undefined);
 
@@ -337,12 +397,20 @@ export function createWebServer(deps: WebServerDeps) {
   api.use('/spotify/reset-auth', requireAdminMiddleware);
 
   api.get('/bot', (_req, res) => {
-    const user = bot.client?.user;
     const session = getWebSession(res);
+    const platforms = getPlatformStatuses();
+    const primary = botRegistry
+      ? botRegistry.getPrimaryBotIdentity()
+      : {
+          ready: bot.isReady(),
+          tag: bot.client?.user?.tag ?? null,
+          avatarUrl: bot.client?.user?.displayAvatarURL?.() ?? null,
+        };
     res.json({
-      ready: bot.isReady(),
-      tag: user?.tag ?? null,
-      avatarUrl: user?.displayAvatarURL?.() ?? null,
+      ready: primary.ready,
+      tag: primary.tag,
+      avatarUrl: primary.avatarUrl,
+      platforms,
       apiTokenHint:
         session?.scope === 'admin' && authConfig.apiToken
           ? `${authConfig.apiToken.slice(0, 6)}••••`
@@ -352,7 +420,7 @@ export function createWebServer(deps: WebServerDeps) {
 
   api.get('/guilds', (_req, res) => {
     const session = getWebSession(res);
-    const allGuilds = bot.listGuildSummaries();
+    const allGuilds = listAllGuilds();
     const guilds =
       session?.scope === 'guild'
         ? allGuilds.filter((g) => g.id === session.guildId)
@@ -373,7 +441,7 @@ export function createWebServer(deps: WebServerDeps) {
     }
     try {
       const actor = getWebActor(res);
-      const { channelName } = await bot.joinVoiceChannelById(req.params.guildId, channelId);
+      const { channelName } = await joinGuildVoice(req.params.guildId, channelId);
       await actionLogs.log({
         guildId: req.params.guildId,
         actorId: actor.id,
@@ -485,7 +553,7 @@ export function createWebServer(deps: WebServerDeps) {
     try {
       const actor = getWebActor(res);
       if (!player.getVoiceChannelId() && parsed.data.voiceChannelId) {
-        await bot.joinVoiceChannelById(guildId, parsed.data.voiceChannelId);
+        await joinGuildVoice(guildId, parsed.data.voiceChannelId);
       }
 
       const now = Date.now();
@@ -788,7 +856,7 @@ export function createWebServer(deps: WebServerDeps) {
 
     const player = players.getOrCreate(guildId);
     player.onDefaultPlaylistChanged(playlist.id);
-    panelManager.scheduleRefresh(guildId, 200);
+    scheduleGuildPanelRefresh(guildId, 200);
 
     if (added.length > 0) {
       const summary =
@@ -833,7 +901,7 @@ export function createWebServer(deps: WebServerDeps) {
     const removed = db.removeDefaultPlaylistTracks(guildId, targetIds, playlist.id);
     const player = players.getOrCreate(guildId);
     player.onDefaultPlaylistChanged(playlist.id);
-    panelManager.scheduleRefresh(guildId, 200);
+    scheduleGuildPanelRefresh(guildId, 200);
 
     if (removed.length > 0) {
       const actor = getWebActor(res);
@@ -882,7 +950,7 @@ export function createWebServer(deps: WebServerDeps) {
     const guildId = req.params.guildId;
     const removedCount = db.clearDefaultPlaylist(guildId, playlist.id);
     players.getOrCreate(guildId).onDefaultPlaylistChanged(playlist.id);
-    panelManager.scheduleRefresh(guildId, 200);
+    scheduleGuildPanelRefresh(guildId, 200);
     const actor = getWebActor(res);
     await actionLogs.log({
       guildId,
@@ -907,7 +975,7 @@ export function createWebServer(deps: WebServerDeps) {
         return;
       }
       if (!player.getVoiceChannelId() && voiceChannelId) {
-        await bot.joinVoiceChannelById(guildId, voiceChannelId);
+        await joinGuildVoice(guildId, voiceChannelId);
       }
       if (res.locals.playlist.id !== db.activeDefaultPlaylistId(guildId)) {
         res.status(409).json({ error: '使用中的歌單已變更，請先確認要播放的歌單。' });
@@ -950,8 +1018,8 @@ export function createWebServer(deps: WebServerDeps) {
       prev.normalizeTargetLufs !== updated.normalizeTargetLufs;
 
     players.getOrCreate(guildId).onSettingsChanged(normChanged);
-    presenceManager.refreshAll();
-    panelManager.scheduleRefresh(guildId, 200);
+    refreshAllPresences();
+    scheduleGuildPanelRefresh(guildId, 200);
 
     const actor = getWebActor(res);
     await actionLogs.log({
@@ -973,7 +1041,7 @@ export function createWebServer(deps: WebServerDeps) {
       return;
     }
     try {
-      const result = await panelManager.deployControlPanel(req.params.guildId, channelId);
+      const result = await deployGuildControlPanel(req.params.guildId, channelId);
       const actor = getWebActor(res);
       await actionLogs.log({
         guildId: req.params.guildId,
@@ -1010,7 +1078,7 @@ export function createWebServer(deps: WebServerDeps) {
       return;
     }
     const updated = db.updateGlobalSettings(parsed.data);
-    presenceManager.refreshAll();
+    refreshAllPresences();
     cache.enforceQuota('youtube');
     cache.enforceQuota('spotify');
 

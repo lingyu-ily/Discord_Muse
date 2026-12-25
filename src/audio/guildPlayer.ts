@@ -1,41 +1,26 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { Readable } from 'node:stream';
-import {
-  AudioPlayerStatus,
-  NoSubscriberBehavior,
-  StreamType,
-  VoiceConnectionStatus,
-  createAudioPlayer,
-  createAudioResource,
-  entersState,
-  joinVoiceChannel,
-  type AudioPlayer,
-  type AudioResource,
-  type DiscordGatewayAdapterCreator,
-  type VoiceConnection,
-} from '@discordjs/voice';
-import prism from 'prism-media';
+import type { DiscordGatewayAdapterCreator } from '@discordjs/voice';
 import type { AppDatabase } from '../db/repositories.js';
 import type { CacheEntry, GuildPlayerSnapshot, LoopMode, Track } from '../types/music.js';
 import { buildNormalizationFilter } from './audioFilters.js';
 import type { BinaryManager } from './binaryManager.js';
 import type { CacheManager } from './cacheManager.js';
 import { DefaultPlaylistSelector, defaultPlaylistTrackToTrack } from './defaultPlaylist.js';
+import { DiscordVoiceTransport } from './discordVoiceTransport.js';
 import { EmptyChannelController } from './emptyChannelController.js';
 import {
   PCM_CHANNELS,
-  PCM_FRAME_BYTES,
   PCM_SAMPLE_RATE,
-  PCM_SAMPLES_PER_FRAME,
   PcmMixerStream,
   type FadeCurve,
 } from './pcmMixer.js';
 import { isSpotifyTrackUrl } from './playlistUrl.js';
+import type { VoiceTransport } from './voiceTransport.js';
 import { isTrackAllowedInMode, type YtDlpService } from './ytdlp.js';
 
 const MANUAL_FADE_CAP_SEC = 1.5;
-const AUDIO_PLAYER_MAX_MISSED_FRAMES = 750; // 15s tolerance for FFmpeg startup, single-pass loudnorm, and HTTP reconnects
 const SPOTIFY_CACHE_WAIT_MS = 90_000;
 
 export type StartDefaultPlaylistResult =
@@ -47,12 +32,21 @@ export type StartDefaultPlaylistResult =
   | 'not_connected'
   | 'no_humans';
 
-export interface VoiceJoinTarget {
-  channelId: string;
-  channelName: string;
-  adapterCreator: DiscordGatewayAdapterCreator;
-  humanCount: number;
-}
+export type VoiceJoinTarget =
+  | {
+      platform?: 'discord';
+      channelId: string;
+      channelName: string;
+      adapterCreator: DiscordGatewayAdapterCreator;
+      humanCount: number;
+    }
+  | {
+      platform: 'fluxer';
+      channelId: string;
+      channelName: string;
+      humanCount: number;
+      createTransport: () => VoiceTransport;
+    };
 
 interface ResolvedTrackInput {
   inputSource: string;
@@ -68,11 +62,9 @@ interface StartFadeOptions {
 }
 
 export class GuildPlayer extends EventEmitter {
-  private readonly audioPlayer: AudioPlayer;
-  private connection: VoiceConnection | null = null;
-  private currentResource: AudioResource | null = null;
+  private transport: VoiceTransport | null = null;
   private mixer: PcmMixerStream | null = null;
-  private opusEncoder: prism.opus.Encoder | null = null;
+  private mixerAttached = false;
   private activeDeckId: number | null = null;
 
   private voiceChannelId: string | null = null;
@@ -86,7 +78,6 @@ export class GuildPlayer extends EventEmitter {
 
   private seekOffsetSec = 0;
   private playGeneration = 0;
-  private suppressNextIdle = false;
   private crossfadeInProgress = false;
 
   private readonly defaultSelector = new DefaultPlaylistSelector();
@@ -124,13 +115,6 @@ export class GuildPlayer extends EventEmitter {
       });
     }
 
-    this.audioPlayer = createAudioPlayer({
-      behaviors: {
-        noSubscriber: NoSubscriberBehavior.Pause,
-        maxMissedFrames: AUDIO_PLAYER_MAX_MISSED_FRAMES,
-      },
-    });
-
     this.emptyController = new EmptyChannelController(
       () => {
         const s = this.db.getGuildSettings(this.guildId);
@@ -143,7 +127,7 @@ export class GuildPlayer extends EventEmitter {
         isPlaying: () => this.status === 'playing' || this.status === 'buffering',
         onPauseForEmpty: () => {
           this.mixer?.pauseImmediate();
-          this.audioPlayer.pause(true);
+          this.transport?.pauseAudio();
           if (this.currentTrack) {
             this.status = 'paused';
           }
@@ -162,7 +146,7 @@ export class GuildPlayer extends EventEmitter {
               this.mixer.resumeImmediate();
             }
           }
-          this.audioPlayer.unpause();
+          this.transport?.unpauseAudio();
           if (this.currentTrack) {
             this.status = 'playing';
           }
@@ -178,14 +162,21 @@ export class GuildPlayer extends EventEmitter {
         },
       },
     );
+  }
 
-    this.audioPlayer.on(AudioPlayerStatus.Playing, () => {
+  private isConnected(): boolean {
+    return this.transport !== null && !this.transport.isDestroyed();
+  }
+
+  private bindTransportEvents(transport: VoiceTransport): void {
+    transport.on('playing', () => {
+      if (this.transport !== transport) return;
       if (this.activeDeckId !== null) {
         this.consecutiveDefaultErrors = 0;
       }
       if (this.emptyController.isPausedByEmptyChannel()) {
         this.mixer?.pauseImmediate();
-        this.audioPlayer.pause(true);
+        this.transport?.pauseAudio();
         this.status = 'paused';
       } else if (this.status !== 'paused' && this.activeDeckId !== null) {
         this.status = 'playing';
@@ -193,18 +184,16 @@ export class GuildPlayer extends EventEmitter {
       this.emitState();
     });
 
-    this.audioPlayer.on(AudioPlayerStatus.Paused, () => {
+    transport.on('paused', () => {
+      if (this.transport !== transport) return;
       if (this.currentTrack) {
         this.status = 'paused';
       }
       this.emitState();
     });
 
-    this.audioPlayer.on(AudioPlayerStatus.Idle, () => {
-      if (this.suppressNextIdle) {
-        this.suppressNextIdle = false;
-        return;
-      }
+    transport.on('idle', () => {
+      if (this.transport !== transport) return;
       const hadTrack = Boolean(this.currentTrack);
       const hadActiveDeck = this.activeDeckId !== null;
       this.destroyMixerSession();
@@ -216,15 +205,25 @@ export class GuildPlayer extends EventEmitter {
       }
     });
 
-    this.audioPlayer.on('error', (err) => {
+    transport.on('error', (err: Error) => {
+      if (this.transport !== transport) return;
       console.error(`[GuildPlayer ${this.guildId}] AudioPlayer 錯誤:`, err.message);
       const hadActiveDeck = this.activeDeckId !== null;
-      if (hadActiveDeck && this.currentTrack?.defaultPlaylistId === this.db.activeDefaultPlaylistId(this.guildId)) {
+      if (
+        hadActiveDeck &&
+        this.currentTrack?.defaultPlaylistId === this.db.activeDefaultPlaylistId(this.guildId)
+      ) {
         this.consecutiveDefaultErrors++;
       }
       this.destroyMixerSession();
       if (hadActiveDeck) {
         void this.handleTrackFinished();
+      }
+    });
+
+    transport.on('disconnected', () => {
+      if (this.transport === transport) {
+        this.handleExternalDisconnect();
       }
     });
   }
@@ -374,7 +373,7 @@ export class GuildPlayer extends EventEmitter {
   }
 
   private ensureMixerSession(): PcmMixerStream {
-    if (this.mixer && !this.mixer.destroyed && this.currentResource) {
+    if (this.mixer && !this.mixer.destroyed && this.mixerAttached) {
       return this.mixer;
     }
 
@@ -393,33 +392,13 @@ export class GuildPlayer extends EventEmitter {
       },
     });
 
-    const encoder = new prism.opus.Encoder({
-      rate: PCM_SAMPLE_RATE,
-      channels: PCM_CHANNELS,
-      frameSize: PCM_SAMPLES_PER_FRAME,
-      readableHighWaterMark: 2,
-      writableHighWaterMark: PCM_FRAME_BYTES,
-    } as ConstructorParameters<typeof prism.opus.Encoder>[0]);
-
     mixer.on('error', (err) => {
       console.warn(`[PcmMixer ${this.guildId}] stream error:`, err.message);
     });
-    encoder.on('error', (err) => {
-      console.warn(`[OpusEncoder ${this.guildId}] stream error:`, err.message);
-    });
-
-    mixer.pipe(encoder);
-
-    const resource = createAudioResource(encoder, {
-      inputType: StreamType.Opus,
-      silencePaddingFrames: 5,
-    });
 
     this.mixer = mixer;
-    this.opusEncoder = encoder;
-    this.currentResource = resource;
-    this.suppressNextIdle = false;
-    this.audioPlayer.play(resource);
+    this.mixerAttached = true;
+    this.transport?.attachMixer(mixer);
 
     return mixer;
   }
@@ -427,6 +406,7 @@ export class GuildPlayer extends EventEmitter {
   private destroyMixerSession(): void {
     this.activeDeckId = null;
     this.crossfadeInProgress = false;
+    this.mixerAttached = false;
 
     if (this.mixer) {
       try {
@@ -441,21 +421,11 @@ export class GuildPlayer extends EventEmitter {
       }
       this.mixer = null;
     }
-    if (this.opusEncoder) {
-      try {
-        this.opusEncoder.destroy();
-      } catch {
-        // ignore
-      }
-      this.opusEncoder = null;
-    }
-    this.currentResource = null;
   }
 
   private handleAllDecksIdle(): void {
     if (!this.currentTrack && this.status !== 'buffering') {
-      this.suppressNextIdle = true;
-      this.audioPlayer.stop(true);
+      this.transport?.stopAudio();
       this.destroyMixerSession();
       this.status = 'idle';
       this.emitState();
@@ -467,9 +437,9 @@ export class GuildPlayer extends EventEmitter {
     this.consecutiveDefaultErrors = 0;
 
     if (
-      this.connection &&
+      this.transport &&
       this.voiceChannelId === target.channelId &&
-      this.connection.state.status !== VoiceConnectionStatus.Destroyed
+      !this.transport.isDestroyed()
     ) {
       this.voiceChannelName = target.channelName;
       this.emptyController.setConnected(true, target.humanCount);
@@ -484,67 +454,46 @@ export class GuildPlayer extends EventEmitter {
     }
 
     const oldChannelId = this.voiceChannelId;
-    if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+    if (this.transport && !this.transport.isDestroyed()) {
       try {
         // The next join moves the bot directly. A separate gateway leave would
         // deliver a disconnect event while the replacement is connecting.
-        this.connection.destroy(false);
+        this.transport.removeAllListeners();
+        this.transport.destroy(false);
       } catch {
         // ignore
       }
     }
 
-    const connection = joinVoiceChannel({
-      channelId: target.channelId,
-      guildId: this.guildId,
-      adapterCreator: target.adapterCreator,
-      selfDeaf: true,
-      selfMute: false,
-    });
-    connection.on('error', (err) => {
-      console.error(
-        `[VoiceConnection guild=${this.guildId} channel=${target.channelId} state=${connection.state.status}]`,
-        err.message,
-      );
-    });
+    const transport: VoiceTransport =
+      target.platform === 'fluxer'
+        ? target.createTransport()
+        : new DiscordVoiceTransport({
+            guildId: this.guildId,
+            channelId: target.channelId,
+            channelName: target.channelName,
+            adapterCreator: target.adapterCreator,
+          });
 
-    this.connection = connection;
+    this.transport = transport;
     this.voiceChannelId = target.channelId;
     this.voiceChannelName = target.channelName;
     this.emptyController.beginConnection(target.humanCount);
-
-    connection.on(VoiceConnectionStatus.Disconnected, async () => {
-      try {
-        await Promise.race([
-          entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
-          entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
-        ]);
-      } catch {
-        if (this.connection === connection) {
-          this.handleExternalDisconnect();
-        }
-      }
-    });
-
-    connection.on(VoiceConnectionStatus.Destroyed, () => {
-      if (this.connection === connection) {
-        this.connection = null;
-      }
-    });
+    this.bindTransportEvents(transport);
 
     try {
-      await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
+      await transport.waitUntilReady(15_000);
     } catch (err) {
-      if (this.connection === connection) {
+      if (this.transport === transport) {
         this.disconnect(false);
       }
-      throw new Error(`無法連線至語音頻道：${(err as Error).message}`);
+      throw err;
     }
-    if (this.connection !== connection) {
+    if (this.transport !== transport) {
       throw new Error('加入語音頻道的請求已取消');
     }
 
-    connection.subscribe(this.audioPlayer);
+    transport.activate();
     const humanCount = this.emptyController.getHumanCount();
     this.emptyController.setConnected(true, humanCount);
 
@@ -567,8 +516,7 @@ export class GuildPlayer extends EventEmitter {
     const prevChannelId = this.voiceChannelId;
     const prevTrackKey = this.currentTrack?.trackKey ?? null;
     this.playGeneration++;
-    this.suppressNextIdle = true;
-    this.audioPlayer.stop(true);
+    this.transport?.stopAudio();
     this.destroyMixerSession();
     this.pendingNextDefaultKey = null;
 
@@ -590,15 +538,17 @@ export class GuildPlayer extends EventEmitter {
     this.status = 'idle';
     this.seekOffsetSec = 0;
 
-    if (this.connection) {
+    if (this.transport) {
+      const oldTransport = this.transport;
+      this.transport = null;
       try {
-        if (this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
-          this.connection.destroy();
+        oldTransport.removeAllListeners();
+        if (!oldTransport.isDestroyed()) {
+          oldTransport.destroy(true);
         }
       } catch {
         // ignore
       }
-      this.connection = null;
     }
 
     this.voiceChannelId = null;
@@ -623,7 +573,7 @@ export class GuildPlayer extends EventEmitter {
     if (
       prevHumans === 0 &&
       humanCount > 0 &&
-      this.connection &&
+      this.isConnected() &&
       !this.currentTrack &&
       this.status === 'idle' &&
       (this.queue.length > 0 || this.canAutoStartDefaultPlaylist())
@@ -654,11 +604,11 @@ export class GuildPlayer extends EventEmitter {
     this.cache.schedulePreCache(this.queue.slice(0, 3), playNow ? 1 : 10);
     this.persistQueue();
 
-    if (!this.currentTrack && this.connection && this.queue.length > 0) {
+    if (!this.currentTrack && this.isConnected() && this.queue.length > 0) {
       void this.playNext();
     } else if (
       accepted.length > 0 &&
-      this.connection &&
+      this.isConnected() &&
       this.currentTrack?.isDefaultPlaylist &&
       settings.defaultPlaylistInterruptOnRequest
     ) {
@@ -772,7 +722,7 @@ export class GuildPlayer extends EventEmitter {
   }
 
   async playNext(fadeOptions: StartFadeOptions = {}): Promise<void> {
-    if (!this.connection) {
+    if (!this.isConnected()) {
       this.status = 'idle';
       this.emitState();
       return;
@@ -797,8 +747,7 @@ export class GuildPlayer extends EventEmitter {
       this.mixer.setHoldOpenWhileBuffering(false);
       this.emitState();
     } else {
-      this.suppressNextIdle = true;
-      this.audioPlayer.stop(true);
+      this.transport?.stopAudio();
       this.destroyMixerSession();
       this.status = 'idle';
       this.emitState();
@@ -939,7 +888,7 @@ export class GuildPlayer extends EventEmitter {
       mixer.pauseImmediate();
     } else if (mixer.getPauseState() !== 'playing') {
       mixer.resumeImmediate();
-      this.audioPlayer.unpause();
+      this.transport?.unpauseAudio();
     }
 
     const effectiveFadeInSec =
@@ -959,11 +908,11 @@ export class GuildPlayer extends EventEmitter {
     this.consecutiveQueueErrors = 0;
 
     if (this.emptyController.getHumanCount() === 0) {
-      this.audioPlayer.pause(true);
+      this.transport?.pauseAudio();
       this.status = 'paused';
       this.emptyController.updateHumanCount(0);
     } else if (options.startPaused) {
-      this.audioPlayer.pause(true);
+      this.transport?.pauseAudio();
       this.status = 'paused';
     } else {
       this.status = 'playing';
@@ -976,7 +925,7 @@ export class GuildPlayer extends EventEmitter {
     options: StartFadeOptions = {},
   ): Promise<void> {
     const track = this.currentTrack;
-    if (!track || !this.connection) return;
+    if (!track || !this.isConnected()) return;
 
     const gen = options.expectedGen ?? ++this.playGeneration;
     this.seekOffsetSec = Math.max(0, Math.floor(seekSec));
@@ -1024,8 +973,7 @@ export class GuildPlayer extends EventEmitter {
       this.currentTrack = null;
       this.seekOffsetSec = 0;
       this.status = 'idle';
-      this.suppressNextIdle = true;
-      this.audioPlayer.stop(true);
+      this.transport?.stopAudio();
       this.destroyMixerSession();
       this.persistQueue();
       this.emitState();
@@ -1066,7 +1014,7 @@ export class GuildPlayer extends EventEmitter {
 
   private async beginAutoCrossfade(fromDeckId: number, targetFadeSec: number): Promise<void> {
     const finished = this.currentTrack;
-    if (!finished || !this.connection || !this.mixer) return;
+    if (!finished || !this.isConnected() || !this.mixer) return;
 
     const candidate = this.peekNextTrackCandidate(finished);
     if (!candidate) return;
@@ -1211,7 +1159,7 @@ export class GuildPlayer extends EventEmitter {
       this.activeDeckId = null;
       if (this.status === 'paused') {
         this.mixer?.resumeImmediate();
-        this.audioPlayer.unpause();
+        this.transport?.unpauseAudio();
       }
       await this.playNext();
       if (prevTrackKey) this.cache.cleanupEphemeral(prevTrackKey);
@@ -1305,7 +1253,7 @@ export class GuildPlayer extends EventEmitter {
 
     if (!shouldFade) {
       this.mixer?.pauseImmediate();
-      this.audioPlayer.pause(true);
+      this.transport?.pauseAudio();
       this.status = 'paused';
       this.emitState();
       return true;
@@ -1317,7 +1265,7 @@ export class GuildPlayer extends EventEmitter {
     const gen = this.playGeneration;
     this.mixer!.fadeOutForPause(settings.pauseFadeSec, () => {
       if (this.status === 'paused' && gen === this.playGeneration) {
-        this.audioPlayer.pause(true);
+        this.transport?.pauseAudio();
       }
     });
     return true;
@@ -1325,7 +1273,7 @@ export class GuildPlayer extends EventEmitter {
 
   resume(): boolean {
     if (!this.currentTrack) {
-      if (this.connection && (this.queue.length > 0 || this.hasEnabledDefaultPlaylist())) {
+      if (this.isConnected() && (this.queue.length > 0 || this.hasEnabledDefaultPlaylist())) {
         this.defaultPlaylistSuppressed = false;
         this.consecutiveDefaultErrors = 0;
         this.consecutiveQueueErrors = 0;
@@ -1344,7 +1292,7 @@ export class GuildPlayer extends EventEmitter {
         this.mixer.resumeImmediate();
       }
     }
-    this.audioPlayer.unpause();
+    this.transport?.unpauseAudio();
     this.status = 'playing';
     this.emitState();
     return true;
@@ -1358,7 +1306,7 @@ export class GuildPlayer extends EventEmitter {
     if (
       this.status === 'paused' ||
       (!this.currentTrack &&
-        this.connection &&
+        this.isConnected() &&
         (this.queue.length > 0 || this.hasEnabledDefaultPlaylist()))
     ) {
       this.resume();
@@ -1368,7 +1316,7 @@ export class GuildPlayer extends EventEmitter {
   }
 
   startDefaultPlaylist(): StartDefaultPlaylistResult {
-    if (!this.connection) return 'not_connected';
+    if (!this.isConnected()) return 'not_connected';
     if (this.emptyController.getHumanCount() === 0) return 'no_humans';
     const settings = this.db.getGuildSettings(this.guildId);
     if (!settings.defaultPlaylistEnabled) return 'disabled';
@@ -1438,10 +1386,9 @@ export class GuildPlayer extends EventEmitter {
   stop(): void {
     const prevTrackKey = this.currentTrack?.trackKey ?? null;
     this.playGeneration++;
-    this.suppressNextIdle = true;
     this.defaultPlaylistSuppressed = true;
     this.pendingNextDefaultKey = null;
-    this.audioPlayer.stop(true);
+    this.transport?.stopAudio();
     this.destroyMixerSession();
     this.currentTrack = null;
     this.queue = [];
@@ -1476,7 +1423,7 @@ export class GuildPlayer extends EventEmitter {
    * at the current playback position.
    */
   async reloadAudioPipeline(): Promise<void> {
-    if (!this.currentTrack || !this.connection) {
+    if (!this.currentTrack || !this.isConnected()) {
       this.emitState();
       return;
     }
@@ -1587,7 +1534,7 @@ export class GuildPlayer extends EventEmitter {
       return;
     }
     if (
-      this.connection &&
+      this.isConnected() &&
       !this.currentTrack &&
       this.status === 'idle' &&
       this.emptyController.getHumanCount() > 0 &&
@@ -1620,7 +1567,7 @@ export class GuildPlayer extends EventEmitter {
     if (playlistId && playlistId !== this.db.activeDefaultPlaylistId(this.guildId)) return;
     this.consecutiveDefaultErrors = 0;
     if (
-      this.connection &&
+      this.isConnected() &&
       !this.currentTrack &&
       this.status === 'idle' &&
       this.emptyController.getHumanCount() > 0 &&

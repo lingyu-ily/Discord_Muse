@@ -9,6 +9,10 @@ import { AppDatabase } from './db/repositories.js';
 import { DiscordBot } from './discord/bot.js';
 import { ControlPanelManager } from './discord/panelManager.js';
 import { PresenceManager } from './discord/presenceManager.js';
+import { FluxerBot } from './fluxer/bot.js';
+import { FluxerControlPanelManager } from './fluxer/panelManager.js';
+import { FluxerPresenceManager } from './fluxer/presenceManager.js';
+import { BotRegistry } from './platform/botRegistry.js';
 import { ActionLogService } from './services/actionLogService.js';
 import { createWebServer } from './web/server.js';
 
@@ -61,19 +65,41 @@ async function main(): Promise<void> {
 
   const players = new PlayerManager(db, cache, ytdlp, binaries);
   const actionLogs = new ActionLogService(db);
-  const panelManager = new ControlPanelManager(db, players);
-  const presenceManager = new PresenceManager(db, players);
 
-  const bot = new DiscordBot(
+  const discordPanelManager = new ControlPanelManager(db, players);
+  const discordPresenceManager = new PresenceManager(db, players);
+  const discordBot = new DiscordBot(
     config,
     db,
     players,
     cache,
     ytdlp,
     actionLogs,
-    panelManager,
-    presenceManager,
+    discordPanelManager,
+    discordPresenceManager,
     spotifyEngine,
+  );
+
+  const fluxerPanelManager = new FluxerControlPanelManager(db, players);
+  const fluxerPresenceManager = new FluxerPresenceManager(db, players);
+  const fluxerBot = new FluxerBot(
+    config,
+    db,
+    players,
+    cache,
+    ytdlp,
+    binaries,
+    actionLogs,
+    fluxerPanelManager,
+    fluxerPresenceManager,
+  );
+
+  const botRegistry = new BotRegistry();
+  botRegistry.register(discordBot.asPlatformAdapter());
+  botRegistry.register(fluxerBot.asPlatformAdapter());
+
+  actionLogs.setChannelLogSender((guildId, channelId, entry) =>
+    botRegistry.sendLogMessage(guildId, channelId, entry),
   );
 
   const web = createWebServer({
@@ -83,17 +109,18 @@ async function main(): Promise<void> {
     cache,
     ytdlp,
     actionLogs,
-    panelManager,
-    presenceManager,
-    bot,
+    panelManager: discordPanelManager,
+    presenceManager: discordPresenceManager,
+    bot: discordBot,
+    botRegistry,
     spotifyEngine,
   });
 
-  // Start Spotify native download engine in background so web/bot come online immediately even while awaiting OAuth
+  // Start Spotify native download engine in background so web/bots come online immediately even while awaiting OAuth
   void spotifyEngine.start();
 
   await web.start();
-  await bot.start();
+  await botRegistry.startAll();
 
   // Exact marker line used by Calagopus / Pterodactyl egg startup detection
   console.log('Discord Muse is ready');
@@ -107,7 +134,7 @@ async function main(): Promise<void> {
       players.shutdownAll();
       await spotifyEngine.stop();
       await web.stop();
-      await bot.stop();
+      await botRegistry.stopAll();
       db.close();
     } catch (err) {
       console.error('[System] 關閉過程發生錯誤:', err);

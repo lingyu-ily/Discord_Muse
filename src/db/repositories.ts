@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { openSqliteDatabase } from './database.js';
+import { isFluxerGuildId } from '../platform/guildKey.js';
 import type {
   ActionLogEntry,
   ActionReplyMode,
@@ -152,22 +153,28 @@ export class AppDatabase {
       .get(guildId) as Record<string, unknown> | undefined;
 
     if (!row) {
+      const defaultLogSources = isFluxerGuildId(guildId)
+        ? '["fluxer","web","system"]'
+        : '["discord","web","system"]';
       this.db
         .prepare(
-          `INSERT INTO guild_settings (guild_id, empty_channel_timeout_sec) VALUES (?, ?)`,
+          `INSERT INTO guild_settings (guild_id, empty_channel_timeout_sec, log_sources_json) VALUES (?, ?, ?)`,
         )
-        .run(guildId, this.defaults.emptyChannelTimeoutSec);
+        .run(guildId, this.defaults.emptyChannelTimeoutSec, defaultLogSources);
       row = this.db
         .prepare('SELECT * FROM guild_settings WHERE guild_id = ?')
         .get(guildId) as Record<string, unknown>;
     }
 
-    let logSources: ActionSource[] = ['discord', 'web', 'system'];
+    let logSources: ActionSource[] = isFluxerGuildId(guildId)
+      ? ['fluxer', 'web', 'system']
+      : ['discord', 'web', 'system'];
     try {
       const parsed = JSON.parse(String(row.log_sources_json ?? '[]'));
       if (Array.isArray(parsed)) {
         logSources = parsed.filter(
-          (s): s is ActionSource => s === 'discord' || s === 'web' || s === 'system',
+          (s): s is ActionSource =>
+            s === 'discord' || s === 'fluxer' || s === 'web' || s === 'system',
         );
       }
     } catch {

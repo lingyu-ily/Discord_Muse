@@ -19,7 +19,13 @@ import { GuildSettingsPage } from './pages/GuildSettingsPage';
 import { LoginPage } from './pages/LoginPage';
 import { LogsPage } from './pages/LogsPage';
 import { PlayerPage } from './pages/PlayerPage';
-import type { ActionLogEntry, AuthSessionInfo, GuildPlayerSnapshot, GuildSummary } from './types';
+import type {
+  ActionLogEntry,
+  AuthSessionInfo,
+  GuildPlayerSnapshot,
+  GuildSummary,
+  PlatformStatusInfo,
+} from './types';
 
 type Tab = 'player' | 'default-playlist' | 'guild-settings' | 'global' | 'logs';
 
@@ -37,9 +43,14 @@ export function App() {
   const [session, setSession] = useState<AuthSessionInfo | null>(null);
   const [loginError, setLoginError] = useState<string>('');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [botInfo, setBotInfo] = useState<{ ready: boolean; tag: string | null }>({
+  const [botInfo, setBotInfo] = useState<{
+    ready: boolean;
+    tag: string | null;
+    platforms?: PlatformStatusInfo[];
+  }>({
     ready: false,
     tag: null,
+    platforms: [],
   });
   const [guilds, setGuilds] = useState<GuildSummary[]>([]);
   const [selectedGuildId, setSelectedGuildId] = useState<string>('');
@@ -77,7 +88,7 @@ export function App() {
   const loadGuilds = async () => {
     try {
       const [bot, g] = await Promise.all([
-        apiRequest<{ ready: boolean; tag: string | null }>('/api/bot'),
+        apiRequest<{ ready: boolean; tag: string | null; platforms?: PlatformStatusInfo[] }>('/api/bot'),
         apiRequest<{ guilds: GuildSummary[] }>('/api/guilds'),
       ]);
       setBotInfo(bot);
@@ -95,7 +106,7 @@ export function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('authError') === 'expired') {
-      setLoginError('此限時登入連結已過期或無效，請重新從 Discord「⚙️ 設定」面板產生新連結，或使用管理員密碼登入。');
+      setLoginError('此限時登入連結已過期或無效，請重新從 Discord「⚙️ 設定」或 Fluxer `!web` 指令產生新連結，或使用管理員密碼登入。');
       params.delete('authError');
       const nextQuery = params.toString();
       const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
@@ -107,7 +118,7 @@ export function App() {
   useEffect(() => {
     return onUnauthorized(() => {
       setSession(null);
-      setLoginError('登入工作階段已過期，請重新從 Discord「⚙️ 設定」取得限時連結或使用管理員密碼登入。');
+      setLoginError('登入工作階段已過期，請重新從 Discord「⚙️ 設定」/ Fluxer `!web` 取得限時連結，或使用管理員密碼登入。');
     });
   }, []);
 
@@ -156,7 +167,7 @@ export function App() {
   useEffect(() => {
     if (!authenticated || !selectedGuildId) return;
     socketRef.current?.emit('guild:subscribe', selectedGuildId);
-    void apiRequest<GuildPlayerSnapshot>(`/api/guilds/${selectedGuildId}/state`)
+    void apiRequest<GuildPlayerSnapshot>(`/api/guilds/${encodeURIComponent(selectedGuildId)}/state`)
       .then(setPlayerState)
       .catch(() => undefined);
   }, [authenticated, selectedGuildId]);
@@ -200,13 +211,33 @@ export function App() {
             </div>
             <div>
               <h1 className="font-bold text-white leading-tight">Discord Muse</h1>
-              <div className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    botInfo.ready ? 'bg-emerald-400' : 'bg-amber-400'
-                  }`}
-                />
-                {botInfo.ready ? botInfo.tag : 'Discord 未連線'}
+              <div className="text-xs text-slate-400 space-y-0.5 mt-0.5">
+                {botInfo.platforms && botInfo.platforms.some((p) => p.enabled) ? (
+                  botInfo.platforms
+                    .filter((p) => p.enabled)
+                    .map((p) => (
+                      <div key={p.platform} className="flex items-center gap-1.5">
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            p.ready ? 'bg-emerald-400' : 'bg-amber-400'
+                          }`}
+                        />
+                        <span className="truncate max-w-[140px]">
+                          {p.platform === 'fluxer' ? 'Fluxer' : 'Discord'}:{' '}
+                          {p.ready ? p.tag ?? '已連線' : '未連線'}
+                        </span>
+                      </div>
+                    ))
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        botInfo.ready ? 'bg-emerald-400' : 'bg-amber-400'
+                      }`}
+                    />
+                    {botInfo.ready ? botInfo.tag : '尚未連線'}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -227,12 +258,13 @@ export function App() {
           </div>
           {guilds.length === 0 ? (
             <div className="text-xs text-slate-500 py-2">
-              尚未偵測到伺服器，請確認已設定 DISCORD_TOKEN 並邀請機器人加入伺服器。
+              尚未偵測到伺服器，請確認已設定 DISCORD_TOKEN 或 FLUXER_TOKEN 並邀請機器人加入伺服器。
             </div>
           ) : (
             <div className="space-y-1 max-h-48 overflow-y-auto">
               {guilds.map((g) => {
                 const selected = g.id === selectedGuildId;
+                const isFluxer = g.platform === 'fluxer';
                 return (
                   <button
                     key={g.id}
@@ -252,7 +284,18 @@ export function App() {
                       </div>
                     )}
                     <div className="min-w-0 flex-1">
-                      <div className="text-sm font-medium truncate">{g.name}</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm font-medium truncate">{g.name}</span>
+                        <span
+                          className={`px-1.5 py-0.2 rounded text-[10px] font-semibold shrink-0 border ${
+                            isFluxer
+                              ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                              : 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                          }`}
+                        >
+                          {isFluxer ? 'Fluxer' : 'Discord'}
+                        </span>
+                      </div>
                       <div className="text-[11px] text-slate-400 truncate">
                         {g.currentTrackTitle || (g.voiceChannelName ? `🔊 ${g.voiceChannelName}` : '待機中')}
                       </div>

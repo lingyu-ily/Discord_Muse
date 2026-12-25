@@ -32,8 +32,15 @@ import type { SpotifyAudioEngine } from '../audio/spotifyAudioEngine.js';
 import { validateQueryForMode, type YtDlpService } from '../audio/ytdlp.js';
 import type { AppConfig } from '../config.js';
 import type { AppDatabase } from '../db/repositories.js';
+import type {
+  PlatformBotAdapter,
+  PlatformGuildSummary,
+  PlatformStatusInfo,
+} from '../platform/botRegistry.js';
+import { isFluxerGuildId } from '../platform/guildKey.js';
 import type { ActionLogService } from '../services/actionLogService.js';
 import type {
+  ActionLogEntry,
   ActionReplyMode,
   DefaultPlaylistMode,
   LoopMode,
@@ -63,6 +70,7 @@ import { renderPlayerPanel } from './panelRenderer.js';
 import type { PresenceManager } from './presenceManager.js';
 import { buildV2NoticePayload, toEphemeralV2 } from './v2Components.js';
 import {
+  buildActionLogPayload,
   buildCacheStatusPayload,
   buildDefaultPlaylistViewPayload,
   buildQueueViewPayload,
@@ -134,8 +142,60 @@ export class DiscordBot {
     this.registerEventHandlers();
   }
 
+  isEnabled(): boolean {
+    return Boolean(this.config.discordToken);
+  }
+
   isReady(): boolean {
     return this.ready;
+  }
+
+  getStatus(): PlatformStatusInfo {
+    const user = this.client.user;
+    return {
+      platform: 'discord',
+      enabled: this.isEnabled(),
+      ready: this.ready,
+      tag: user?.tag ?? null,
+      avatarUrl: user?.displayAvatarURL?.() ?? null,
+      guildCount: this.ready ? this.client.guilds.cache.size : 0,
+    };
+  }
+
+  async sendLogMessage(
+    _guildId: string,
+    channelId: string,
+    entry: ActionLogEntry,
+  ): Promise<void> {
+    if (!this.ready) return;
+    try {
+      const channel = await this.client.channels.fetch(channelId);
+      if (!channel || !channel.isTextBased() || !('send' in channel)) return;
+      const payload = buildActionLogPayload(entry);
+      await (channel as { send: (p: unknown) => Promise<unknown> }).send(payload);
+    } catch (err) {
+      console.warn(`[DiscordBot] 無法傳送紀錄至頻道 ${channelId}:`, (err as Error).message);
+    }
+  }
+
+  asPlatformAdapter(): PlatformBotAdapter {
+    return {
+      platform: 'discord',
+      isEnabled: () => this.isEnabled(),
+      isReady: () => this.isReady(),
+      getStatus: () => this.getStatus(),
+      start: () => this.start(),
+      stop: () => this.stop(),
+      listGuildSummaries: () => this.listGuildSummaries(),
+      joinVoiceChannelById: (guildId, channelId) => this.joinVoiceChannelById(guildId, channelId),
+      deployControlPanel: (guildId, channelId) =>
+        this.panelManager.deployControlPanel(guildId, channelId),
+      scheduleControlPanelRefresh: (guildId, delayMs) =>
+        this.panelManager.scheduleRefresh(guildId, delayMs),
+      refreshPresence: () => this.presenceManager.refreshAll(),
+      sendLogMessage: (guildId, channelId, entry) =>
+        this.sendLogMessage(guildId, channelId, entry),
+    };
   }
 
   async start(): Promise<void> {
@@ -172,6 +232,7 @@ export class DiscordBot {
 
   private attachPlayerSystemLogs(): void {
     this.players.on('emptyPaused', ({ guildId, emptyLeaveAt }: { guildId: string; emptyLeaveAt: number | null }) => {
+      if (isFluxerGuildId(guildId)) return;
       const sec = emptyLeaveAt ? Math.max(1, Math.round((emptyLeaveAt - Date.now()) / 1000)) : 0;
       void this.actionLogs.log({
         guildId,
@@ -184,6 +245,7 @@ export class DiscordBot {
     });
 
     this.players.on('emptyResumed', ({ guildId }: { guildId: string }) => {
+      if (isFluxerGuildId(guildId)) return;
       void this.actionLogs.log({
         guildId,
         actorId: 'system',
@@ -195,6 +257,7 @@ export class DiscordBot {
     });
 
     this.players.on('emptyLeaveTimeout', ({ guildId }: { guildId: string }) => {
+      if (isFluxerGuildId(guildId)) return;
       void this.actionLogs.log({
         guildId,
         actorId: 'system',
@@ -206,6 +269,7 @@ export class DiscordBot {
     });
 
     this.players.on('trackError', ({ guildId, track, error }: { guildId: string; track: { title: string }; error: string }) => {
+      if (isFluxerGuildId(guildId)) return;
       void this.actionLogs.log({
         guildId,
         actorId: 'system',
@@ -219,6 +283,7 @@ export class DiscordBot {
     this.players.on(
       'defaultPlaylistErrorLimit',
       ({ guildId, errorCount }: { guildId: string; errorCount: number }) => {
+        if (isFluxerGuildId(guildId)) return;
         void this.actionLogs.log({
           guildId,
           actorId: 'system',
@@ -313,7 +378,7 @@ export class DiscordBot {
 
   // ==================== Web API Helpers ====================
 
-  listGuildSummaries() {
+  listGuildSummaries(): PlatformGuildSummary[] {
     if (!this.ready) return [];
     return [...this.client.guilds.cache.values()].map((guild) => {
       const snap = this.players.getOrCreate(guild.id).getSnapshot();
@@ -334,6 +399,8 @@ export class DiscordBot {
 
       return {
         id: guild.id,
+        platform: 'discord' as const,
+        rawGuildId: guild.id,
         name: guild.name,
         iconUrl: guild.iconURL({ size: 128 }),
         memberCount: guild.memberCount,
